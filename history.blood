@@ -1,0 +1,135 @@
+/// Conversations a person had in a project before, in Pi or Claude Code, so work can go on from
+/// where it stopped.
+namespace orchex
+
+@derive(Eq, Show)
+pub struct Past {
+    /// Whose files it is in: an entry's `past`.
+    pub harness: str, pub id: str, pub title: str, pub used: i64,
+    /// The worktree it was in, or empty for the project's own folder.
+    pub tree: str = "" }
+
+/// How many of each harness's newest conversations are looked at.
+priv const PAST_MAX: u64 = 8
+/// Titles are near one end of a session file, which can be many megabytes.
+priv const PAST_READ: u64 = 131_072
+
+/// Up to `PAST_READ` bytes from the start of `path`, or from its end.
+priv fn read_part(path: str, from_end: bool) -> str needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    try {
+        let size = std.sys.Fs.stat(path)?.len
+        let at = if from_end && size > PAST_READ { size - PAST_READ } else { 0 }
+        let fd = std.sys.Fs.open(path, .Read)?
+        let got = try std.sys.Fs.read_at(fd, at, PAST_READ, mut b)
+        std.sys.Fs.close(move fd)?
+        let _ = got?
+    } catch { std.sys.IoError { .. } => return "" }
+    (move b).into_str_lossy()
+}
+
+/// The session files in `dir`, newest first.
+priv fn newest_files(dir: str) -> Vec<Found> needs { std.sys.Fs } {
+    let out: Vec<Found> = []
+    for e in list_or_none(dir) {
+        if e.name.ends_with(".jsonl") {
+            let path = std.path.join(dir, e.name)
+            out.push(Found { used: changed_at(path), dir: path })
+        }
+    }
+    out.sort_by({ a, b => b.used.cmp(a.used) })
+    let top: Vec<Found> = []
+    for i in 0..std.num.min(out.len(), PAST_MAX) { top.push(out[i].clone()) }
+    top
+}
+
+priv fn get_text(v: std.json.Value, key: str) -> str { json_text(v.get(key) ?? std.json.Value.Null) }
+
+/// The title in the last part of a Claude Code session file: its own, else the last thing asked.
+pub fn claude_title(text: str) -> str {
+    let title = ""
+    let asked = ""
+    for line in text.lines() {
+        if !line.contains("\"ai-title\"") && !line.contains("\"custom-title\"") && !line.contains("\"last-prompt\"") { continue }
+        let v = try { std.json.decode<std.json.Value>(line)? } catch { std.json.Bad { .. } => continue }
+        let kind = get_text(v, "type")
+        if kind == "ai-title" { title = get_text(v, "aiTitle") }
+        if kind == "custom-title" { title = get_text(v, "customTitle") }
+        if kind == "last-prompt" { asked = get_text(v, "lastPrompt") }
+    }
+    one_line(if title.is_empty() { asked } else { title })
+}
+
+/// What the person first asked in a Pi session file.
+pub fn pi_title(text: str) -> str {
+    for line in text.lines() {
+        if !line.contains("\"user\"") { continue }
+        let v = try { std.json.decode<std.json.Value>(line)? } catch { std.json.Bad { .. } => continue }
+        let said = try {
+            let m = v.get("message")?
+            if get_text(m, "role") != "user" { "" } else {
+                match m.get("content")? {
+                    .Str { value } => value
+                    .List { items } => if items.len() > 0 { get_text(items[0], "text") } else { "" }
+                    _ => ""
+                }
+            }
+        } catch { std.NotFound { .. } => "" }
+        if !said.is_empty() { return one_line(said) }
+    }
+    ""
+}
+
+/// The start of `s` as one line. A brief from the conductor is named by its task.
+priv fn one_line(s: str) -> str {
+    let body = s.clone()
+    if s.starts_with("Task from the person's main chat") {
+        let cut = s.find("\n\n") ?? s.len()
+        if cut < s.len() { body = s[cut + 2..s.len()].clone() }
+    }
+    let flat = std.text.replace(body.trim().clone(), "\n", " ")
+    let end = std.num.min(flat.len(), 100)
+    while end > 0 && end < flat.len() && (flat.byte(end) & 0xc0) == 0x80 { end -= 1 }
+    flat[0..end].clone()
+}
+
+/// The folder name Pi keeps a project's sessions under.
+pub fn pi_slug(dir: str) -> str { "--${std.text.replace(dir[1..dir.len()].clone(), "/", "-")}--" }
+
+/// Past conversations in `dir`, newest first.
+pub fn past_sessions(user: str, dir: str) -> Vec<Past> needs { std.sys.Fs } {
+    let out: Vec<Past> = []
+    for f in newest_files(std.path.join(user, ".claude/projects/${claude_slug(dir)}")) {
+        let name = base_name(f.dir)
+        let title = claude_title(read_part(f.dir, true))
+        if !title.is_empty() { out.push(Past { harness: "claude", id: name[0..name.len() - 6].clone(), title, used: f.used }) }
+    }
+    for f in newest_files(std.path.join(user, ".pi/agent/sessions/${pi_slug(dir)}")) {
+        let name = base_name(f.dir)
+        let at = name.find("_") ?? name.len()
+        let title = pi_title(read_part(f.dir, false))
+        if at < name.len() && !title.is_empty() { out.push(Past { harness: "pi", id: name[at + 1..name.len() - 6].clone(), title, used: f.used }) }
+    }
+    out.sort_by({ a, b => b.used.cmp(a.used) })
+    out
+}
+
+/// Past conversations in the project in `dir` and in its worktrees, also those that are gone.
+pub fn project_past(home: str, user: str, dir: str) -> Vec<Past> needs { std.sys.Fs } {
+    let out = past_sessions(user, dir)
+    for t in all_trees(home) {
+        if t.project != dir { continue }
+        for p in past_sessions(user, work_dir(t)) { let q = p.clone(); q.tree = t.id.clone(); out.push(q) }
+    }
+    out.sort_by({ a, b => b.used.cmp(a.used) })
+    out
+}
+
+/// Whether Claude Code has conversation `id` open now. Continuing that one has to make a copy.
+pub fn claude_is_open(user: str, id: str) -> bool needs { std.sys.Fs } {
+    let base = std.path.join(user, ".claude/sessions")
+    for e in list_or_none(base) {
+        if e.name.ends_with(".json") && read_or_empty(std.path.join(base, e.name)).contains("\"$id\"") { return true }
+    }
+    false
+}

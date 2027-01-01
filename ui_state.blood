@@ -1,0 +1,217 @@
+/// What the UI knows and where things go on screen. Nothing here touches the terminal.
+namespace orchex
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: u64 = 0, pub y: u64 = 0, pub w: u64 = 0, pub h: u64 = 0 }
+
+pub fn Rect.has(r: Rect, col: u64, row: u64) -> bool {
+    col >= r.x && col < r.x + r.w && row >= r.y && row < r.y + r.h
+}
+
+/// `Float` is the floating terminal, which is on screen exactly while it has the focus.
+@derive(Copy, Eq, Show)
+pub enum Focus { Side, Main, Term, Float }
+
+/// Where the split terminal is: put away, right of the session, or below it.
+@derive(Copy, Eq, Show)
+pub enum Split { Hidden, Beside, Below }
+
+/// Pane bodies; each has a one-row title above it, unless it starts on the top row. A pane with no width is hidden.
+@derive(Copy, Eq, Show)
+pub struct Layout { pub side: Rect, pub main: Rect, pub term: Rect }
+
+priv const SIDE_W: u64 = 32
+
+/// The size chosen for the split terminal: its width on the right and its height below. 0 is the
+/// usual size.
+@derive(Copy, Eq, Show)
+pub struct Size { pub w: u64 = 0, pub h: u64 = 0 }
+
+/// However it is resized, the split terminal and the session beside it keep at least this much.
+pub const TERM_MIN: Size = Size { w: 20, h: 3 }
+pub const MAIN_MIN: Size = Size { w: 40, h: 4 }
+
+/// Every pane there is room for. When the session and the terminal can't both fit, the one without
+/// the focus gives way; on a narrow window the project list does too, and the session has no title:
+/// the bottom line names it. The terminal is as big as `size` says, as far as the window allows. Its
+/// usual size is NvChad's: a fifth of the window's width or three tenths of its height, but never too
+/// small to use.
+pub fn layout(cols: u64, rows: u64, narrow: bool, focus: Focus, split: Split, size: Size) -> Layout {
+    let h = if rows > 2 { rows - 2 } else { 0 }
+    let none = Rect {}
+    if narrow && focus is .Side { return Layout { side: Rect { x: 0, y: 1, w: cols, h }, main: none, term: none } }
+    let side = if narrow { none } else { Rect { x: 0, y: 1, w: SIDE_W, h } }
+    let x = if narrow { 0 } else { SIDE_W + 1 }
+    let y: u64 = if narrow { 0 } else { 1 }
+    let body = Rect { x, y, w: cols - x, h: if narrow && rows > 1 { rows - 1 } else { h } }
+    if split is .Below && (!narrow || rows >= NARROW_SPLIT_ROWS) {
+        let th = std.num.max(rows * 3 / 10, 4)
+        if body.h >= th + 5 {
+            if size.h != 0 { th = std.num.clamp(size.h, TERM_MIN.h, body.h - 1 - MAIN_MIN.h) }
+            let mh = body.h - th - 1
+            return Layout { side, main: Rect { x, y, w: body.w, h: mh }, term: Rect { x, y: y + mh + 1, w: body.w, h: th } }
+        }
+    }
+    if split is .Beside && cols >= 130 {
+        let tw = std.num.max(cols / 5, 40)
+        if size.w != 0 { tw = std.num.clamp(size.w, TERM_MIN.w, body.w - 1 - MAIN_MIN.w) }
+        let mw = body.w - tw - 1
+        return Layout { side, main: Rect { x, y: 1, w: mw, h }, term: Rect { x: x + mw + 1, y: 1, w: tw, h } }
+    }
+    if focus is .Term && !(split is .Hidden) { Layout { side, main: none, term: body } } else { Layout { side, main: body, term: none } }
+}
+
+/// The edge between the session and the split terminal, which can be dragged: the line between them,
+/// or the terminal's title when it is below. Empty unless both are on screen.
+pub fn Layout.edge(l: Layout) -> Rect {
+    if l.main.w == 0 || l.term.w == 0 { Rect {} }
+    else if l.term.y == l.main.y { Rect { x: l.term.x - 1, y: 0, w: 1, h: l.term.h + 1 } }
+    else { Rect { x: l.term.x, y: l.term.y - 1, w: l.term.w, h: 1 } }
+}
+
+/// `size` with the edge moved to `col`, or to `row` when the terminal is below.
+pub fn Layout.edge_to(l: Layout, size: Size, col: u64, row: u64) -> Size {
+    let e = l.edge()
+    if e.w == 0 { return size }
+    if e.w == 1 {
+        let end = l.term.x + l.term.w
+        let w = if end > col + 1 { end - col - 1 } else { 0 }
+        return Size { w: std.num.clamp(w, TERM_MIN.w, l.main.w + l.term.w - MAIN_MIN.w), h: size.h }
+    }
+    let end = l.term.y + l.term.h
+    let h = if end > row + 1 { end - row - 1 } else { 0 }
+    Size { w: size.w, h: std.num.clamp(h, TERM_MIN.h, l.main.h + l.term.h - MAIN_MIN.h) }
+}
+
+/// The size chosen for project folder `dir`. An empty folder is the conductor's terminal.
+pub fn size_for(sizes: Vec<(str, Size)>, dir: str) -> Size {
+    for (d, s) in sizes { if d == dir { return s } }
+    Size {}
+}
+
+pub fn set_size(mut sizes: Vec<(str, Size)>, dir: str, size: Size) {
+    for i in 0..sizes.len() { if sizes[i].0 == dir { sizes[i] = (dir.clone(), size); return } }
+    sizes.push((dir.clone(), size))
+}
+
+/// One project to a line: width, height, folder. Anything else is skipped.
+pub fn parse_sizes(text: str) -> Vec<(str, Size)> {
+    let out: Vec<(str, Size)> = []
+    for line in text.lines() {
+        let a = line.find(" ") ?? line.len()
+        if a == line.len() { continue }
+        let rest = line[a + 1..line.len()].clone()
+        let b = rest.find(" ") ?? rest.len()
+        if b == rest.len() { continue }
+        let bad: u64 = 0xffffffff
+        let size = Size { w: std.text.parse_u64(line[0..a]) ?? bad, h: std.text.parse_u64(rest[0..b]) ?? bad }
+        if size.w < bad && size.h < bad { set_size(mut out, rest[b + 1..rest.len()].clone(), size) }
+    }
+    out
+}
+
+pub fn sizes_text(sizes: Vec<(str, Size)>) -> str {
+    let out = ""
+    for (d, s) in sizes { if s != (Size {}) { out.push("${s.w} ${s.h} $d\n") } }
+    out
+}
+
+/// The floating terminal with its border: NvChad's half by two fifths of the window, centred, larger
+/// where that would be too small to use. The status line stays clear.
+pub fn float_box(cols: u64, rows: u64) -> Rect {
+    let room = if rows > 1 { rows - 1 } else { 0 }
+    let w = std.num.min(std.num.max((cols + 1) / 2, 60) + 2, cols)
+    let h = std.num.min(std.num.max((rows * 2 + 4) / 5, 12) + 2, room)
+    Rect { x: (cols - w) / 2, y: (room - h) / 2, w, h }
+}
+
+/// The floating terminal itself: inside its border, or on a narrow window all but the bottom line,
+/// where a border would cost too much.
+pub fn float_body(cols: u64, rows: u64, narrow: bool) -> Rect {
+    if narrow { Rect { x: 0, y: 0, w: cols, h: if rows > 1 { rows - 1 } else { 0 } } } else { float_box(cols, rows).inside() }
+}
+
+/// The part of a bordered box inside the border.
+pub fn Rect.inside(r: Rect) -> Rect {
+    if r.w < 3 || r.h < 3 { Rect {} } else { Rect { x: r.x + 1, y: r.y + 1, w: r.w - 2, h: r.h - 2 } }
+}
+
+/// The name at the top of the sidebar. Every line is `BRAND_W` columns.
+pub const BRAND: [str; 3] = [
+    "╔═╗╦═╗╔═╗╦ ╦╔═╗═╗ ╦",
+    "║ ║╠╦╝║  ╠═╣║╣ ╔╩╦╝",
+    "╚═╝╩╚═╚═╝╩ ╩╚═╝╩ ╚═",
+]
+pub const BRAND_W: u64 = 19
+/// The brand and an empty row on each side of it.
+priv const BRAND_H: u64 = 5
+
+/// The sidebar's brand and its list of `lines` rows. The brand only gets rows the list has no use
+/// for, so it goes away (no height) before it would hide a session.
+pub fn split_side(side: Rect, lines: u64) -> (Rect, Rect) {
+    if side.w < BRAND_W + 4 || side.h < BRAND_H + std.num.max(lines, 2) {
+        return (Rect { x: side.x, y: side.y, w: side.w, h: 0 }, side)
+    }
+    (Rect { x: side.x, y: side.y, w: side.w, h: BRAND_H },
+        Rect { x: side.x, y: side.y + BRAND_H, w: side.w, h: side.h - BRAND_H })
+}
+
+/// The pane to the left or right of `f`.
+pub fn Focus.step(f: Focus, right: bool) -> Focus {
+    if right { if f is .Side { .Main } else { .Term } } else { if f is .Term { .Main } else { .Side } }
+}
+
+/// One line of the project tree.
+@derive(Copy, Eq, Show)
+pub enum Row { Project(u32), Session(u32) }
+
+/// The conductor first, with the terminals of no project, then each project with its agents and
+/// terminals under it.
+pub fn tree(st: State) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for s in st.sessions { if s.kind == "conductor" { out.push(.Session(s.id)) } }
+    if st.scope == 0 { for s in st.sessions { if s.project == 0 && s.kind == "shell" { out.push(.Session(s.id)) } } }
+    for p in st.projects {
+        out.push(.Project(p.id))
+        for s in st.sessions { if s.project == p.id && s.kind == "agent" { out.push(.Session(s.id)) } }
+        for s in st.sessions { if s.project == p.id && s.kind == "shell" { out.push(.Session(s.id)) } }
+    }
+    out
+}
+
+pub fn State.session(st: State, id: u32) -> Option<SessionInfo> {
+    for s in st.sessions { if s.id == id { return .Some(s.clone()) } }
+    .None
+}
+
+pub fn State.project_name(st: State, id: u32) -> str {
+    for p in st.projects { if p.id == id { return p.name.clone() } }
+    ""
+}
+
+/// The shell in the project's floating terminal, or in its split one. `floats` says which float.
+pub fn State.shell_of(st: State, project: u32, floating: bool, floats: Vec<u32>) -> Option<u32> {
+    for s in st.sessions { if s.project == project && s.kind == "shell" && s.alive && floats.contains(s.id) == floating { return .Some(s.id) } }
+    .None
+}
+
+/// Themes whose name contains every letter run of `query`, in order.
+pub fn match_themes(themes: Vec<Theme>, query: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..themes.len() { if themes[i].name.contains(query) { out.push(i) } }
+    out
+}
+
+/// What a status dot says about a session.
+@derive(Copy, Eq, Show)
+pub enum Mood { Working, Idle, NeedsYou, Exited }
+
+/// An agent that printed within this long is working.
+pub const WORKING_NS: u64 = 1_500_000_000
+
+pub fn mood(alive: bool, belled: bool, last_out: u64, now: u64) -> Mood {
+    if !alive { .Exited }
+    else if belled { .NeedsYou }
+    else if last_out != 0 && now < last_out + WORKING_NS { .Working }
+    else { .Idle }
+}

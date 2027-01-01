@@ -1,0 +1,28 @@
+namespace orchex
+
+// Screens of the real OpenCode 2.7.0, as text, at 120, 77 and 40 columns.
+
+priv fn opencode() -> Harness {
+    for h in read_harnesses("").list { if h.name == "opencode" { return h.clone() } }
+    Harness {}
+}
+
+priv fn screen(name: str) -> str needs { std.sys.Fs } { read_or_empty("testdata/opencode_$name.txt") }
+
+test "OpenCode's screens read as what it is doing, also in a narrow window" {
+    provide { std.sys.SystemFs } {
+        for s in ["idle", "idle_40", "done_40", "done_77"] { assert opencode().seen(screen(s)) is .Quiet }
+        for s in ["busy", "busy_40"] { assert opencode().seen(screen(s)) is .Busy }
+        assert opencode().seen(screen("permission")) is .Asking
+        assert opencode().seen("loading") is .Unclear
+    }
+}
+
+test "its answer is what comes after the last task, not the one before" {
+    provide { std.sys.SystemFs } {
+        let said = opencode().answer(screen("done_77"))
+        assert said.contains("The lighthouse keeper found a bottle") && said.contains("burns.") && !said.contains("Write a 40 word") && !said.contains("Build ·")
+        let two = "  ┃\n  ┃  First task\n  ┃\n     one\n     Build · X · 1s\n\n  ┃\n  ┃  Second task\n  ┃\n\n     two\n     Build · X · 1s\n\n  ┃\n  ┃  Build · X\n  ╹▀▀▀\n  ~/app  ctrl+p commands\n"
+        assert opencode().answer(two).trim() == "two"
+    }
+}

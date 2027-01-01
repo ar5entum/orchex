@@ -1,0 +1,182 @@
+/// `orchex size`: what this terminal is really like, against what Orchex takes it for, so a report
+/// that a screen is wrong comes with evidence. It asks the terminal itself, not only the system.
+namespace orchex
+
+pub fn report_path(home: str) -> str { std.path.join(home, "size-report.txt") }
+priv fn windows_path(home: str) -> str { std.path.join(home, "windows") }
+priv const WINDOWS_KEPT: u64 = 40
+
+/// Now, to the second, in UTC.
+priv fn stamp() -> str needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    std.time.format_rfc3339(std.time.Timestamp { ns: t.ns - t.ns % 1_000_000_000 })
+}
+
+/// How Orchex treats a window of this size.
+pub fn size_verdict(cols: u64, rows: u64, remote: bool) -> str {
+    if cols < narrow_under(remote) { "phone layout, :: opens commands" }
+    else if is_small(cols, rows, remote) { "desktop layout, :: opens commands" }
+    else { "desktop layout, :: is plain text (not over ssh, and not under $NARROW columns)" }
+}
+
+/// The last cursor position in `got`, which a terminal sends as `ESC [ row ; column R`.
+pub fn cursor_reply(got: str) -> Option<(u64, u64)> {
+    let found: Option<(u64, u64)> = .None
+    for piece in got.split("\x1b[") {
+        let end = piece.find("R") ?? 0
+        let both = piece[0..end].clone()
+        let semi = both.find(";") ?? 0
+        if semi == 0 { continue }
+        let row = std.text.parse_u64(both[0..semi]) ?? 0
+        let col = std.text.parse_u64(both[semi + 1..both.len()]) ?? 0
+        if row > 0 && col > 0 { found = .Some((row, col)) }
+    }
+    found
+}
+
+/// Each character of `s` by its number, since many that look like a colon are not one.
+pub fn code_points(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if !out.is_empty() { out.push(" ") }
+        out.push("U+${hex4(c)}")
+    }
+    if out.is_empty() { "nothing" } else { out }
+}
+
+priv fn hex4(n: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    let left = n
+    while left > 0 || out.len() < 4 {
+        let d = (left % 16).to_u64()
+        out = "${digits[d..d + 1]}$out"
+        left = left / 16
+    }
+    out
+}
+
+/// What the typed colons would do in a session where `::` is live.
+pub fn colons_verdict(typed: str) -> str {
+    if typed.starts_with("::") { "two plain colons, as Orchex expects" }
+    else if typed.is_empty() { "nothing was typed" }
+    else if after_colons(typed) is .Some(_) { "not two plain colons, but Orchex takes them as such" }
+    else { "NOT taken as ::, so Orchex would not open its command line" }
+}
+
+/// Keeps a line for each size a window of Orchex has had, newest last.
+pub fn note_window(home: str, cols: u64, rows: u64, remote: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    add_window_line(home, "${if remote { "over ssh" } else { "this computer" }}  ${cols}x$rows  ${size_verdict(cols, rows, remote)}")
+}
+
+priv fn add_window_line(home: str, line: str) needs { std.sys.Fs, std.sys.Clock } {
+    let kept: Vec<str> = []
+    for old in read_or_empty(windows_path(home)).lines() { if !old.is_empty() { kept.push(old.clone()) } }
+    kept.push("${stamp()}  $line")
+    let out = ""
+    let from = if kept.len() > WINDOWS_KEPT { kept.len() - WINDOWS_KEPT } else { 0 }
+    for i in from..kept.len() { out.push("${kept[i]}\n") }
+    let _ = save_text(windows_path(home), out)
+}
+
+/// How a swipe or the wheel arrived in this much input, if it did: as wheel reports, or as a run of
+/// arrow keys, which is what a terminal sends that does not think the mouse was asked for.
+pub fn swipe_in(got: [u8]) -> Option<str> {
+    let run: u64 = 0
+    let last: u8 = 0
+    for i in 0..got.len() {
+        if got[i] != 27 || i + 2 >= got.len() { continue }
+        if i + 4 < got.len() && got[i + 1] == '[' && got[i + 2] == '<' && got[i + 3] == '6' && (got[i + 4] == '4' || got[i + 4] == '5') { return .Some("wheel reports (SGR ${if got[i + 4] == '4' { "64, up" } else { "65, down" }})") }
+        let arrow = (got[i + 1] == '[' || got[i + 1] == 'O') && (got[i + 2] == 'A' || got[i + 2] == 'B')
+        if !arrow { run = 0; continue }
+        run = if got[i + 2] == last { run + 1 } else { 1 }
+        last = got[i + 2]
+        // A key held down repeats too, but not several times in one read.
+        if run == 4 { return .Some("${if last == 'A' { "up" } else { "down" }} arrow keys, several at once") }
+    }
+    .None
+}
+
+/// Keeps how a swipe arrived from a phone, once for each way, and nothing else that was typed.
+pub fn note_swipe(home: str, what: str) needs { std.sys.Fs, std.sys.Clock } { add_window_line(home, "over ssh  a swipe came as $what") }
+
+/// Sends `ask` and waits for the cursor position it makes the terminal send, and how long that took.
+priv fn ask_cursor(mut h: terminal.Host, ask: str) -> Option<(u64, u64, u64)> needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let begun = std.perf.now_ns()
+    if !h.write(ask) { return .None }
+    let until = begun + 4_000_000_000
+    let buf: [u8; 256] = [0; 256]
+    let got = std.bytes.Bytes.new()
+    while std.perf.now_ns() < until {
+        let n = h.read(until, mut buf)
+        if n < 0 { return .None }
+        got.push_bytes(buf[0..n.to_u64()])
+        if cursor_reply(text_of(got)) is .Some((row, col)) { return .Some((row, col, (std.perf.now_ns() - begun) / 1_000_000)) }
+    }
+    .None
+}
+
+/// The line the person types, shown as it comes. It gives up after a minute.
+priv fn typed_line(mut h: terminal.Host) -> str needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let until = std.perf.now_ns() + 60_000_000_000
+    let buf: [u8; 256] = [0; 256]
+    let got = std.bytes.Bytes.new()
+    while std.perf.now_ns() < until {
+        let n = h.read(until, mut buf)
+        if n < 0 { break }
+        let shown = std.bytes.Bytes.new()
+        for i in 0..n.to_u64() {
+            let b = buf[i]
+            if b == 13 || b == 10 || b == 3 { return text_of(got) }
+            got.push_byte(b)
+            shown.push_byte(if b == 27 { 94 } else { b })
+        }
+        if !h.write(shown.view_of()) { break }
+    }
+    text_of(got)
+}
+
+/// Checks this terminal, prints what it found and keeps it in the Orchex folder.
+pub fn size_report(home: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+{
+    let (cols, rows, px, py): (u64, u64, u64, u64) = try {
+        let w = std.os.term_winsize(1)?
+        (w.cols.to_u64(), w.rows.to_u64(), w.x_pixels.to_u64(), w.y_pixels.to_u64())
+    } catch { std.os.Errno { .. } => (0, 0, 0, 0) }
+    let out = "orchex size, ${stamp()}\n"
+    let used = (if cols == 0 { 80 } else { cols }, if rows == 0 { 24 } else { rows })
+    out.push("reported size   ${if cols == 0 || rows == 0 { "none, so Orchex assumes 80x24" } else { "${cols}x$rows (columns x rows), ${px}x$py pixels" }}\n")
+    let h = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false, inline: 1 })
+    if h.is_tty() {
+        let corner = ask_cursor(mut h, "\x1b7\x1b[999;999H\x1b[6n\x1b8")
+        match corner {
+            .Some((r, c, ms)) => {
+                out.push("real size       ${c}x$r, asked of the terminal: ${if c == used.0 && r == used.1 { "the same" } else { "DIFFERENT from what Orchex uses" }}\n")
+                out.push("round trip      $ms ms\n")
+            }
+            .None => out.push("real size       the terminal did not answer\n")
+        }
+        // Six characters Orchex draws with. A terminal that makes any of them wide moves further.
+        if ask_cursor(mut h, "\r═║●▎…→\x1b[6n") is .Some((_, c, _)) {
+            out.push("symbols         ${if c == 7 { "one column each, as expected" } else { "take ${c - 1} columns, not 6: the screen will be out of line" }}\n")
+        }
+        let _ = h.write("\r\x1b[KType :: then enter: ")
+        let typed = typed_line(mut h)
+        let _ = h.write("\r\x1b[K")
+        out.push(":: arrives as   ${code_points(typed)}: ${colons_verdict(typed)}\n")
+    } else { out.push("real size       not run in a terminal\n") }
+    let _ = (move h).close()
+    let remote = over_ssh()
+    let inside = std.sys.Env.var("TMUX") is .Some(_) || std.sys.Env.var("STY") is .Some(_)
+    out.push("connection      ${if remote { "over ssh" } else { "this computer" }}${if inside { ", going by where tmux or screen was started, which may be wrong" } else { "" }}\n")
+    out.push("so Orchex uses  ${size_verdict(used.0, used.1, remote)}\n")
+    let vars = ""
+    for name in ["TERM", "COLUMNS", "LINES", "LANG", "TMUX", "STY", "SSH_TTY", "ORCHEX_SESSION"] { if std.sys.Env.var(name) is .Some(v) { vars.push(" $name=$v") } }
+    out.push("settings       $vars\n")
+    let recent = read_or_empty(windows_path(home)).trim_end()
+    if !recent.is_empty() { out.push("Orchex windows, newest last:\n${tail_lines(recent, 6)}\n") }
+    let kept = save_text(report_path(home), out)
+    if kept { out.push("Kept in ${report_path(home)}\n") }
+    out
+}

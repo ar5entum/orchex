@@ -1,0 +1,145 @@
+/// Colour themes. Orchex ships its own `blood` pair plus every NvChad base46 theme.
+namespace orchex
+
+/// One theme: 24-bit `0xRRGGBB` colours named by role.
+@derive(Eq, Show)
+pub struct Theme {
+    pub name: str,
+    pub dark: bool,
+    pub bg: u32,
+    pub bg_dark: u32,
+    pub bg_alt: u32,
+    pub surface: u32,
+    pub line: u32,
+    pub muted: u32,
+    pub fg: u32,
+    pub red: u32,
+    pub green: u32,
+    pub yellow: u32,
+    pub blue: u32,
+    pub purple: u32,
+    pub cyan: u32,
+    pub orange: u32,
+    pub accent: u32,
+    pub status_bg: u32,
+}
+
+/// The default: Blood's crimson (`#dc1f3a`) on its near-black (`#090909`).
+pub fn blood_dark() -> Theme {
+    Theme {
+        name: "blood", dark: true,
+        bg: 0x0d0809, bg_dark: 0x090909, bg_alt: 0x170d10, surface: 0x241318, line: 0x3d1c24,
+        muted: 0x9a7680, fg: 0xeadbd8,
+        red: 0xf0455d, green: 0x97b07c, yellow: 0xdba764, blue: 0x8aa0c4, purple: 0xc07fa8,
+        cyan: 0x86b3ad, orange: 0xe8794f, accent: 0xdc1f3a, status_bg: 0x1a0a0e,
+    }
+}
+
+pub fn blood_light() -> Theme {
+    Theme {
+        name: "blood_light", dark: false,
+        bg: 0xfbf5f3, bg_dark: 0xf3eae7, bg_alt: 0xf4e9e6, surface: 0xead9d5, line: 0xdcc4bf,
+        muted: 0x7a5a58, fg: 0x2b1214,
+        red: 0xb5132b, green: 0x47662f, yellow: 0x855309, blue: 0x3a5882, purple: 0x823a6c,
+        cyan: 0x29655f, orange: 0xa34015, accent: 0xb5132b, status_bg: 0xf0dfdb,
+    }
+}
+
+/// Every theme, Orchex's own first.
+pub fn all_themes() -> Vec<Theme> {
+    let out: Vec<Theme> = [blood_dark(), blood_light()]
+    for t in move base46_themes() { out.push(move t) }
+    out
+}
+
+pub fn theme_index(themes: Vec<Theme>, name: str) -> Option<u64> {
+    for i in 0..themes.len() {
+        if themes[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// The colour an app inside a pane gets for ANSI slot `idx` (0..15).
+pub fn Theme.ansi(t: Theme, idx: u8) -> u32 {
+    match idx {
+        0 => t.surface,
+        1 | 9 => t.red,
+        2 | 10 => t.green,
+        3 | 11 => t.yellow,
+        4 | 12 => t.blue,
+        5 | 13 => t.purple,
+        6 | 14 => t.cyan,
+        8 => t.muted,
+        _ => t.fg,
+    }
+}
+
+priv fn vt_rgb(c: u32) -> vt.Rgb {
+    vt.Rgb.new((c >> 16).to_u8(), ((c >> 8) & 0xff).to_u8(), (c & 0xff).to_u8())
+}
+
+/// The palette an embedded terminal answers colour queries from.
+pub fn Theme.palette(t: Theme) -> vt.Palette {
+    let p = vt.Palette.default_dark()
+    for i in 0..16u64 { p.base_ansi[i] = vt_rgb(t.ansi(i.to_u8())) }
+    p.base_fg = vt_rgb(t.fg)
+    p.base_bg = vt_rgb(t.bg)
+    p.base_cursor = vt_rgb(t.accent)
+    p
+}
+
+pub fn Theme.scheme(t: Theme) -> vt.ColorScheme {
+    if t.dark { .Dark } else { .Light }
+}
+
+/// User settings, kept as `key = value` lines.
+@derive(Eq, Show)
+pub struct Settings {
+    pub theme: str = "blood",
+    /// The pair the toggle key flips between: dark, then light.
+    pub toggle_dark: str = "blood",
+    pub toggle_light: str = "blood_light",
+    /// The system appearance last acted on (`dark` or `light`), so a theme picked by hand stays
+    /// until the system next changes.
+    pub seen: str = "",
+}
+
+pub fn parse_settings(text: str) -> Settings {
+    let s = Settings {}
+    for raw in text.lines() {
+        let .Some((key, val)) = config_line(raw) else { continue }
+        if key == "theme" { s.theme = val.clone() }
+        if key == "toggle_dark" { s.toggle_dark = val.clone() }
+        if key == "toggle_light" { s.toggle_light = val.clone() }
+        if key == "seen" { s.seen = val.clone() }
+    }
+    s
+}
+
+pub fn Settings.entries(s: Settings) -> Vec<(str, str)> {
+    [("theme", s.theme.clone()), ("toggle_dark", s.toggle_dark.clone()), ("toggle_light", s.toggle_light.clone()), ("seen", s.seen.clone())]
+}
+
+/// The theme the toggle key moves to from `current`.
+pub fn Settings.toggled(s: Settings, current: str) -> str {
+    if current == s.toggle_dark { s.toggle_light.clone() } else { s.toggle_dark.clone() }
+}
+
+/// The theme to move to now that the system looks `look`, if any: only when that changed, and only
+/// from a theme in the toggle pair.
+pub fn Settings.follow(s: Settings, look: str) -> Option<str> {
+    if look == s.seen || (s.theme != s.toggle_dark && s.theme != s.toggle_light) { return .None }
+    .Some(if look == "light" { s.toggle_light.clone() } else { s.toggle_dark.clone() })
+}
+
+/// Makes `name` the chosen theme. One with a `_light` partner brings the partner along as the
+/// toggle pair, so `everforest` flips to `everforest_light`.
+pub fn Settings.choose(mut s: Settings, themes: Vec<Theme>, name: str) {
+    s.theme = name.clone()
+    let dark = if name.ends_with("_light") { name[0..name.len() - 6].clone() } else { name.clone() }
+    let light = "${dark}_light"
+    if theme_index(themes, dark) is .Some(_) && theme_index(themes, light) is .Some(_) {
+        s.toggle_dark = dark
+        s.toggle_light = light
+    }
+}

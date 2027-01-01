@@ -1,0 +1,32 @@
+namespace orchex
+
+test "a setup is done once in a folder, and again when that is new, the command is another or it failed" {
+    let log = ev(made_tree("app/fix"))
+    log.push(ev(TreeEvent { ev: "setup", tree: "app/fix", ran: "npm ci" }))
+    log.push(ev(TreeEvent { ev: "opened", tree: "app/fix" }))
+    assert read_trees(log)[0].ready == "npm ci" && read_trees(log)[0].trouble.is_empty()
+    assert read_trees("$log${ev(TreeEvent { ev: "remade", tree: "app/fix" })}")[0].ready.is_empty()
+    log.push(ev(TreeEvent { ev: "setup", tree: "app/fix", ran: "npm ci", text: "npm ci: it ended with code 1" }))
+    assert read_trees(log)[0].ready.is_empty() && read_trees(log)[0].trouble.contains("code 1")
+    log.push(ev(TreeEvent { ev: "setup", tree: "app/fix", ran: "npm ci", spilled: ".env" }))
+    assert read_trees(log)[0].ready == "npm ci" && read_trees(log)[0].trouble.contains(".env")
+}
+
+test "a setup gets ten minutes unless the project says" {
+    assert setup_minutes("", "/x/app") == 10 && setup_minutes("project.app.setup_minutes = 45", "/x/app") == 45
+    assert setup_minutes("project.app.setup_minutes = 0", "/x/app") == 1
+}
+
+test "what an interrupted attempt had is in the report and survives a replay" {
+    let s = three(1000, 2)
+    start(mut s, 0)
+    assert s.apply(Event { ev: "cancelled" })
+    assert s.apply(Event { ev: "failed", node: "left", attempt: 1, text: "The swarm was cancelled." })
+    assert !s.apply(Event { ev: "kept", node: "left", attempt: 2, commit: "c9" })
+    assert s.apply(Event { ev: "kept", node: "left", attempt: 1, text: "its folder is /h/left-1" })
+    assert s.summary().contains("/h/left-1")
+    // Committed by a later try, and only once.
+    assert s.apply(Event { ev: "kept", node: "left", attempt: 1, commit: "c9" })
+    assert !s.apply(Event { ev: "kept", node: "left", attempt: 1, commit: "c8" })
+    assert s.summary().contains("Attempt 1 was interrupted; what it had by then is commit c9.")
+}

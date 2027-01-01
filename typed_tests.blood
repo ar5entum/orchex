@@ -1,0 +1,404 @@
+namespace orchex
+
+test "the start of a word finds its command, and every key's action has a command" {
+    for (typed, word) in [("l", "list"), ("c", "chat"), ("cl", "close"), ("ca", "cancel"), ("SW", "swarm"), ("send hello there", "send"),
+        ("se hello", "send"), ("key", "key"), ("lea", "leave"), ("fl", "float"), ("up", "up")] {
+        assert match_commands(typed)[0].0 == word
+    }
+    assert match_commands("").len() == COMMANDS.len() && match_commands("zzz").len() == 0
+    // The grid of words has seven columns for each.
+    for c in COMMANDS { assert c.0.len() <= 7 }
+}
+
+test "keys are named one by one, with a number to repeat the last" {
+    assert keys_named("up 3", false) == [(terminal.KEY_UP, 0), (terminal.KEY_UP, 0), (terminal.KEY_UP, 0)]
+    assert keys_named("down enter", false) == [(terminal.KEY_DOWN, 0), (terminal.KEY_ENTER, 0)]
+    assert keys_named("ctrl+C", false) == [('c', terminal.MOD_CTRL)]
+    assert keys_named("shift+tab", false) == [(terminal.KEY_TAB, terminal.MOD_SHIFT)]
+    assert keys_named("x", false).len() == 0 && keys_named("x", true) == [('x', 0)]
+    assert keys_named("up and away", false).len() == 0 && keys_named("3", false).len() == 0 && keys_named("", true).len() == 0
+}
+
+test "wrapping loses no word, never exceeds the width, and hard wrapping loses nothing at all" {
+    let text = "The login page fails on phones because déjà-vu 日本語テキスト overflows https://example.com/a/very/long/address/that/cannot/break here."
+    for w in 2u64..90 {
+        for hard in [false, true] {
+            let joined = ""
+            for p in wrap(text, w, hard) {
+                assert std.text.str_width(p) <= w
+                joined.push(p)
+            }
+            if hard { assert joined == text } else { assert std.text.replace(joined, " ", "") == std.text.replace(text, " ", "") }
+        }
+    }
+    assert wrap("one two three", 7, false) == ["one two", "three"]
+    assert wrap("", 10, false) == [""]
+}
+
+test "cutting keeps the asked end" {
+    assert cut("/code/apps/web", 8, true) == "…pps/web" && cut("/code/apps/web", 8, false) == "/code/a…"
+    assert cut("short", 8, true) == "short"
+}
+
+test "a Pi session file gives the messages people read, and nothing of the rest" {
+    let file = "cut off line\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}}
+{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"hm\"},{\"type\":\"text\",\"text\":\"one\\ntwo\"}]}}
+{\"type\":\"message\",\"message\":{\"role\":\"toolResult\",\"content\":[{\"type\":\"text\",\"text\":\"no\"}]}}
+{\"type\":\"custom_message\",\"customType\":\"orchex-report\",\"content\":\"done\",\"display\":true}
+{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\"}]}}
+"
+    let parts = pi_parts(file)
+    assert parts.len() == 3
+    assert parts[0] == Part { head: "you", text: "hi" } && parts[1] == Part { head: "chat", text: "one\ntwo" } && parts[2] == Part { head: "report", text: "done" }
+    assert pick_part(parts, "report") == "done" && pick_part([parts[0].clone(), parts[1].clone()], "") == "one\ntwo"
+    assert pick_part(parts, "all").contains("you:\nhi")
+}
+
+test "a page keeps its message at the top when the window changes, and steps by message" {
+    let p = Page { parts: [Part { head: "a", text: "some words to wrap over lines" }, Part { head: "b", text: "x" }, Part { head: "c", text: "y" }] }
+    p.fit(40)
+    p.top = p.start_of(1)
+    p.fit(10)
+    assert p.lines[p.top] == "── b ──" && p.here() == "x"
+    p.step(true)
+    assert p.here() == "y"
+    p.step(true)
+    assert p.here() == "y"
+    p.step(false)
+    p.step(false)
+    assert p.here().starts_with("some") && p.top == 0
+}
+
+test "clipboard text is whole up to what terminals take, then its end" {
+    let (code, whole) = clip_code("hi é")
+    assert whole && code == "\x1b]52;c;aGkgw6k=\x07"
+    let (long, all) = clip_code("é".repeat(40_000))
+    assert !all && long.len() < 74_000
+    assert tail_lines("a\nb\n\nc\n", 2) == "\nc" && tail_lines("a", 5) == "a"
+}
+
+priv fn phone_ui(cols: u64, rows: u64) -> Ui { working_ui(cols, rows, [sh(20, 1)]) }
+
+priv fn type_text(mut u: Ui, text: str) needs { std.sys.Fs } { for c in text.chars() { u.key(c, 0, terminal.KEY_PRESS, 0) } }
+
+priv fn say_line(mut u: Ui, text: str) needs { std.sys.Fs } { type_text(mut u, text); u.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, 0) }
+
+/// What the program in `sid` was sent.
+priv fn sent_to(mut u: Ui, sid: u32) -> str fails { BadFrame } {
+    let out = ""
+    loop { if take_frame(mut u.tx)? is .Some(f) { if f.kind == MSG_INPUT && f.sid == sid { out.push(f.data.to_str() ?? "?") } } else { break } }
+    out
+}
+
+test "two colons open the command line on a small window only, and the program is left as it was" {
+    provide { std.sys.MemFs } {
+        for (cols, rows, opens) in [(40u64, 20u64, true), (60, 30, true), (100, 14, true), (100, 30, false), (200, 50, false)] {
+            let u = phone_ui(cols, rows)
+            type_text(mut u, "a:b::")
+            assert (u.mode is .Command) == opens
+            assert sent_to(mut u, 10)? == (if opens { "a:b:\x7f" } else { "a:b::" })
+        }
+        // A third gives the program both; backspace just goes back.
+        let u = phone_ui(40, 20)
+        type_text(mut u, ":::")
+        assert u.mode is .Normal && sent_to(mut u, 10)? == ":\x7f::"
+        type_text(mut u, "::")
+        u.key(terminal.KEY_BACKSPACE, 0, terminal.KEY_PRESS, 0)
+        assert u.mode is .Normal
+    }
+}
+
+test "every pane, terminal and list can be reached with ordinary characters" {
+    provide { std.sys.MemFs } {
+        for (cols, rows) in [(40u64, 20u64), (50, 24), (60, 30)] {
+            let u = phone_ui(cols, rows)
+            say_line(mut u, "::list")
+            assert u.focus is .Side
+            say_line(mut u, ":back")
+            assert u.focus is .Main
+            say_line(mut u, "::term")
+            assert u.focus is .Term && u.focused_sid() == 20 && u.layout().main.w == 0
+            say_line(mut u, "::below")
+            assert u.split is .Below && (u.layout().main.w > 0) == (rows >= NARROW_SPLIT_ROWS)
+            say_line(mut u, "::hide")
+            assert u.split is .Hidden && u.focus is .Main
+            say_line(mut u, "::float")
+            assert u.focus is .Float
+            say_line(mut u, "::chat")
+            assert u.open == 9 && u.focus is .Main
+            // The conductor has no view here, so one colon is enough.
+            say_line(mut u, ":open login")
+            assert u.open == 10
+            say_line(mut u, "::focus")
+            assert u.mode is .Scope
+            u.key(terminal.KEY_BACKSPACE, 0, terminal.KEY_PRESS, 0)
+            say_line(mut u, "::close")
+            assert u.mode is .ConfirmClose
+            type_text(mut u, "n")
+            say_line(mut u, "::help")
+            assert u.mode is .Read
+            type_text(mut u, "q")
+            say_line(mut u, "::leave")
+            assert u.quit
+        }
+    }
+}
+
+test "typed keys and messages reach the program, and enter alone repeats a key" {
+    provide { std.sys.MemFs } {
+        let u = phone_ui(40, 20)
+        let _ = sent_to(mut u, 10)?
+        for (line, bytes) in [("::esc", "\x1b"), ("::ctrl+c", "\x03"), ("::down 2 enter", "\x1b[B\x1b[B\r"), ("::", "\x1b[B\x1b[B\r"), ("::shift+tab", "\x1b[Z"), ("::key y", "y")] {
+            say_line(mut u, line)
+            assert sent_to(mut u, 10)? == ":\x7f$bytes"
+        }
+        let _ = frames(mut u)?
+        say_line(mut u, "::send fix it please")
+        let got: Vec<str> = []
+        loop { if take_frame(mut u.tx)? is .Some(f) { if f.kind == MSG_MESSAGE { got.push(f.data.to_str() ?? "") } } else { break } }
+        assert got == ["fix it please"]
+    }
+}
+
+test "the split is resized and undone without arrows, a mouse or escape" {
+    provide { std.sys.MemFs } {
+        let u = phone_ui(50, 24)
+        say_line(mut u, "::below")
+        let was = u.layout().term.h
+        say_line(mut u, "::resize")
+        assert u.mode is .Resize
+        type_text(mut u, "kkk")
+        assert u.layout().term.h == was + 3
+        type_text(mut u, "q")
+        assert u.layout().term.h == was && u.mode is .Normal
+        say_line(mut u, "::resize")
+        say_line(mut u, "j")
+        assert u.layout().term.h == was - 1 && u.mode is .Normal
+    }
+}
+
+test "a swarm is cancelled by name, after asking" {
+    provide { std.sys.MemFs } {
+        let u = phone_ui(40, 20)
+        say_line(mut u, "::cancel")
+        assert u.mode is .Normal && u.notice.contains("which")
+        for (answer, sends) in [("n", false), ("y", true)] {
+            let _ = frames(mut u)?
+            say_line(mut u, "::cancel s3")
+            assert u.mode is .ConfirmCancel
+            type_text(mut u, answer)
+            let asked = false
+            for f in frames(mut u)? { if f == (MSG_CALL, 0) { asked = true } }
+            assert asked == sends
+        }
+    }
+}
+
+test "lists work without arrows: colon is next and goes round" {
+    provide { std.sys.MemFs } {
+        let u = phone_ui(40, 20)
+        u.mode = .Agents
+        let n = u.agents.matching("").len()
+        for i in 1..n { type_text(mut u, ":"); assert u.pick == i }
+        type_text(mut u, ":")
+        assert u.pick == 0
+    }
+}
+
+test "scrolling a program that has the whole screen is left to it" {
+    let u = phone_ui(40, 20)
+    let i = u.view_at(10) ?? 0
+    u.views[i].term.feed_str("\x1b[?1049h")
+    u.turn(true)
+    assert sent_to(mut u, 10)? == "\x1b[5~"
+    u.views[i].term.feed_str("\x1b[?1003h\x1b[?1006h")
+    u.turn(true)
+    assert sent_to(mut u, 10)?.starts_with("\x1b[<64;")
+}
+
+test "the first key after a pause says this window's sizes again" {
+    provide { std.sys.MemFs } {
+        let u = phone_ui(40, 20)
+        u.fit_panes()
+        let _ = frames(mut u)?
+        for (at, says) in [(1u64, false), (1_500_000_000, false), (9_000_000_000, true), (9_100_000_000, false)] {
+            u.now = at
+            u.touch()
+            u.fit_panes()
+            assert (frames(mut u)?.len() > 0) == says
+        }
+    }
+}
+
+priv fn row_of(g: terminal.Grid, y: u64, cols: u64) -> str {
+    let s = ""
+    for x in 0..cols { s.push(terminal.cell_text(g, x, y)) }
+    s.trim_end()
+}
+
+test "on a phone the bottom line names the pane, and long text grows it instead of being cut" {
+    provide { std.sys.MemFs } {
+        for (cols, rows) in [(40u64, 20u64), (50, 24), (60, 30)] {
+            let u = phone_ui(cols, rows)
+            let g = terminal.new_grid(cols, rows)
+            u.draw(mut g)
+            assert row_of(g, rows - 1, cols).contains("app / fix login") && row_of(g, rows - 1, cols).ends_with(":: menu")
+            say_line(mut u, "::send")
+            assert u.mode is .Compose
+            let text = "the login page fails on phones and I would like you to find out why it does before Friday"
+            type_text(mut u, text)
+            u.draw(mut g)
+            let shown = ""
+            for y in rows - 4..rows { shown.push(row_of(g, y, cols)) }
+            assert std.text.replace(shown, " ", "").contains("beforeFriday▏") && std.text.replace(shown, " ", "").contains("likeyoutofind")
+        }
+    }
+}
+
+test "over ssh :: works at any size, and on this computer a wide window leaves it alone" {
+    provide { std.sys.MemFs } {
+        for (cols, rows, remote, opens, narrow) in [(77u64, 44u64, true, true, true), (99, 44, true, true, true), (100, 44, true, true, false),
+            (171, 20, true, true, false), (250, 70, true, true, false), (77, 44, false, false, false), (171, 20, false, false, false), (69, 44, false, true, true)] {
+            let u = phone_ui(cols, rows)
+            u.remote = remote
+            assert u.narrow() == narrow && (u.layout().side.w == 0) == narrow
+            type_text(mut u, "std::vec : :")
+            // The rest of the line went to the command line or to the program, never both.
+            assert (u.mode is .Command) == opens
+            if !opens { assert sent_to(mut u, 10)? == "std::vec : :" }
+        }
+    }
+}
+
+test "colons from any keyboard open the command line and leave the program as it was" {
+    provide { std.sys.MemFs } {
+        for (typed, sent) in [("::", ":\x7f"), (": :", ": \x7f\x7f"), (":\u{a0}:", ":\u{a0}\x7f\x7f"), ("：：", "：\x7f"), ("：:", "：\x7f"), ("∶∶", "∶\x7f"), ("∷", "")] {
+            let u = phone_ui(50, 24)
+            type_text(mut u, typed)
+            assert u.mode is .Command && sent_to(mut u, 10)? == sent
+            // A space the keyboard adds, before or after the word, changes nothing.
+            say_line(mut u, "\u{a0}list\u{a0}")
+            assert u.focus is .Side
+        }
+        // A colon in a sentence, a wider gap, or anything in between is only text.
+        for text in ["a: b: c", ":  :", ":a:", ": a :"] {
+            let u = phone_ui(50, 24)
+            type_text(mut u, text)
+            assert u.mode is .Normal && sent_to(mut u, 10)? == text
+        }
+        // A third gives back what was typed.
+        let u = phone_ui(50, 24)
+        type_text(mut u, ": ::")
+        assert u.mode is .Normal && sent_to(mut u, 10)? == ": \x7f\x7f: :"
+    }
+}
+
+test "a pasted command waits for enter, and pasted code stays code" {
+    assert pasted_command("::") == .Some("") && pasted_command("：：") == .Some("") && pasted_command("::list") == .Some("list")
+    assert pasted_command(":: open login\u{a0}") == .Some("open login")
+    for code in ["::std", "std::vec", "::list\nx", ":", "", "a", "::before { }"] { assert pasted_command(code) is .None }
+    provide { std.sys.MemFs } {
+        let u = phone_ui(171, 20)
+        u.paste("::list")
+        assert u.mode is .Normal
+        u.remote = true
+        u.paste("::list")
+        assert u.mode is .Command && u.input == "list" && !(u.focus is .Side)
+    }
+}
+
+test "scroll takes any dash a keyboard sends" {
+    for (arg, lines) in [("-10", -10i64), ("–10", -10), ("— 3", -3), ("−7", -7), ("10", 10), ("+4", 4), ("", -10), ("0", 0)] { assert scroll_lines(arg) == .Some(lines) }
+    for arg in ["up", "-", "1x", "--2"] { assert scroll_lines(arg) is .None }
+}
+
+priv fn long_ui() -> Ui {
+    let u = phone_ui(77, 44)
+    u.remote = true
+    let i = u.view_at(10) ?? 0
+    u.fit_panes()
+    for n in 0..300u64 { u.views[i].term.feed_str("line $n\r\n") }
+    u
+}
+
+test "the wheel scrolls a plain pane, which stays there under new output and says so" {
+    provide { std.sys.MemFs } {
+        let u = long_ui()
+        let i = u.view_at(10) ?? 0
+        let g = terminal.new_grid(77, 44)
+        let _ = sent_to(mut u, 10)?
+        for _ in 0..4u64 { u.mouse(terminal.MOUSE_SCROLL_UP, 0, 20, 10, 0) }
+        assert u.views[i].term.viewport_offset() == 12 && sent_to(mut u, 10)? == ""
+        u.draw(mut g)
+        let top = row_of(g, 0, 77)
+        assert row_of(g, 42, 77).contains("↓ 12 newer lines · ::bottom")
+        u.views[i].term.feed_str("more\r\nand more\r\n")
+        u.draw(mut g)
+        assert row_of(g, 0, 77) == top && row_of(g, 42, 77).contains("↓ 14 newer lines")
+        // Wheeling to the end follows the output again.
+        for _ in 0..5u64 { u.mouse(terminal.MOUSE_SCROLL_DOWN, 0, 20, 10, 0) }
+        u.draw(mut g)
+        assert u.views[i].term.viewport_offset() == 0 && !row_of(g, 42, 77).contains("newer")
+        // So does a tap on the marker.
+        u.mouse(terminal.MOUSE_SCROLL_UP, 0, 20, 10, 0)
+        u.mouse(terminal.MOUSE_PRESS, 0, 38, 42, 0)
+        assert u.views[i].term.viewport_offset() == 0
+    }
+}
+
+test "typed scrolling goes on from where the pane was, though :: itself is typed into it" {
+    provide { std.sys.MemFs } {
+        let u = long_ui()
+        let i = u.view_at(10) ?? 0
+        for at in [10u64, 20, 30] { say_line(mut u, "::scroll -10"); assert u.views[i].term.viewport_offset() == at }
+        say_line(mut u, "::scroll 5")
+        assert u.views[i].term.viewport_offset() == 25
+        say_line(mut u, "::top")
+        assert u.views[i].term.viewport_offset() > 200
+        say_line(mut u, "::bottom")
+        assert u.views[i].term.viewport_offset() == 0
+        say_line(mut u, "::scroll up")
+        assert u.notice.contains("ten lines")
+    }
+}
+
+test "a full-screen program gets the wheel, and no wheel ever becomes an arrow key for an agent" {
+    provide { std.sys.MemFs } {
+        let u = phone_ui(77, 44)
+        u.remote = true
+        let i = u.view_at(10) ?? 0
+        u.views[i].term.feed_str("\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h")
+        u.mouse(terminal.MOUSE_SCROLL_UP, 0, 19, 9, 0)
+        assert sent_to(mut u, 10)? == "\x1b[<64;20;10M"
+        u.scroll_by(-3)
+        assert sent_to(mut u, 10)?.count("\x1b[<64;") == 3
+        u.scroll_by(2)
+        assert sent_to(mut u, 10)?.count("\x1b[<65;") == 2
+        u.scroll_end(true)
+        assert sent_to(mut u, 10)? == "\x1b[1;5H"
+        u.scroll_end(false)
+        assert sent_to(mut u, 10)? == "\x1b[1;5F"
+        // One without the mouse: a page for a whole swipe, even where arrows were asked for.
+        u.views[i].term.feed_str("\x1b[?1000l\x1b[?1002l\x1b[?1007h")
+        u.now = 5_000_000_000
+        for _ in 0..9u64 { u.mouse(terminal.MOUSE_SCROLL_UP, 0, 19, 9, 0) }
+        assert sent_to(mut u, 10)? == "\x1b[5~"
+    }
+}
+
+test "a new session's first screen is taken at the size it was started with" {
+    let u = phone_ui(77, 44)
+    u.remote = true
+    u.frame(Frame { kind: MSG_OUTPUT, sid: 30, data: std.bytes.Bytes.from_vec(std.bytes.of_str("hi")) })
+    let i = u.view_at(30) ?? 0
+    assert u.views[i].term.rows() == 43 && u.views[i].term.cols() == 77
+    // That was a guess, so the session is told the size once, even though the pane has it already.
+    u.state.sessions.push(SessionInfo { id: 30, project: 1, name: "new", kind: "agent", alive: true })
+    u.open = 30
+    for told in [1u64, 0] {
+        u.fit_panes()
+        let n: u64 = 0
+        for (kind, sid) in frames(mut u)? { if kind == MSG_RESIZE && sid == 30 { n += 1 } }
+        assert n == told
+    }
+}

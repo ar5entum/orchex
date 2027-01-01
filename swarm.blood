@@ -1,0 +1,418 @@
+/// Build swarms: a graph of tasks whose results are commits. This file is the rules alone, as plain
+/// functions from logged events to state, so a restart that replays the log ends where it left off.
+/// `docs/orchestrator-design.md` says why.
+namespace orchex
+
+/// Runs at once on this machine, over every swarm.
+pub const MAX_RUNS: u64 = 8
+pub const MAX_NODES: u64 = 200
+/// The longest result kept from a run.
+pub const RESULT_MAX: u64 = 6000
+
+/// A task as the person writes it. `base` is the node whose commit it starts from, `read` the nodes
+/// it is shown.
+@derive(std.Json, Eq, Show)
+pub struct NodeSpec {
+    pub key: str,
+    pub brief: str,
+    @std.Json(omit_empty) pub base: str = "",
+    @std.Json(omit_empty) pub read: Vec<str> = [],
+    /// How many of the nodes it waits for must succeed; 0 for all.
+    pub at_least: u64 = 0,
+    @std.Json(omit_empty) pub check: str = "",
+    @std.Json(omit_empty) pub agent: str = "",
+}
+
+/// The file `orchex swarm run` takes. Money is in dollars there and in millionths everywhere else.
+@derive(std.Json)
+pub struct SwarmSpec {
+    pub name: str,
+    pub budget: f64,
+    pub per_attempt: f64,
+    pub minutes: u64 = 20,
+    pub slots: u64 = 2,
+    pub agent: str = "",
+    pub nodes: Vec<NodeSpec>,
+}
+
+/// A swarm settled enough to run: which repository, from which commit, with which command lines.
+@derive(std.Json, Eq, Show)
+pub struct Plan {
+    pub name: str,
+    pub repo: str,
+    pub base: str,
+    pub budget: u64,
+    pub cap: u64,
+    pub minutes: u64,
+    pub slots: u64,
+    /// `nodes[i].agent` holds the command line once the daemon has looked it up.
+    pub nodes: Vec<NodeSpec>,
+}
+
+/// Another node's result, as an attempt was given it.
+@derive(std.Json, Eq, Show)
+pub struct Given { pub node: str, pub commit: str, @std.Json(omit_empty) pub result: str = "" }
+
+/// One line of a swarm's log. `ev` says which fields matter:
+/// - `created`: plan
+/// - `started`: node, attempt, session, commit (what it starts from), given, failed
+/// - `running`, `sealing`: node, attempt
+/// - `done`: node, attempt, commit (what it made), text (its result), micros, denials
+/// - `failed`: as `done`, where text is why and commit is what it left, if anything
+/// - `cut`: node, attempt, micros; the daemon stopped while it ran
+/// - `kept`: node, attempt, and what an interrupted attempt had: commit, or text saying where it is
+/// - `skipped`: node, text
+/// - `cancelled`
+/// - `ended`: text (the report)
+/// - `taken`: the conductor has the report
+@derive(std.Json, Eq, Show)
+pub struct Event {
+    pub ev: str,
+    /// Seconds since 1970.
+    pub at: u64 = 0,
+    @std.Json(omit_empty) pub node: str = "",
+    pub attempt: u32 = 0,
+    pub session: u32 = 0,
+    @std.Json(omit_empty) pub commit: str = "",
+    @std.Json(omit_empty) pub given: Vec<Given> = [],
+    /// Nodes it would have been given, had they not failed.
+    @std.Json(omit_empty) pub failed: Vec<str> = [],
+    @std.Json(omit_empty) pub text: str = "",
+    pub micros: u64 = 0,
+    pub denials: u64 = 0,
+    @std.Json(omit_empty) pub plan: Option<Plan> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum NodeState { Waiting, Preparing, Running, Sealing, Done, Failed, Skipped }
+
+pub struct Node {
+    pub spec: NodeSpec,
+    pub state: NodeState,
+    /// Its latest attempt; 0 before the first.
+    pub attempt: u32,
+    pub session: u32,
+    /// What its latest attempt started from and was given.
+    pub base: str,
+    pub given: Vec<Given>,
+    pub missing: Vec<str>,
+    /// Its artifact once done, or what a failed attempt left.
+    pub commit: str,
+    pub result: str,
+    pub micros: u64,
+}
+
+pub struct Swarm {
+    pub id: str,
+    pub plan: Plan,
+    pub nodes: Vec<Node>,
+    /// Millionths of a dollar, counting a run that was cut off at its full cap.
+    pub spent: u64,
+    pub cancelled: bool,
+    pub ended: bool,
+    pub taken: bool,
+    pub report: str,
+    /// Its log could not be written, so nothing more happens to it until the daemon starts again.
+    pub stuck: bool,
+    /// What attempts that were interrupted had by then.
+    pub kept: Vec<Kept>,
+}
+
+pub struct Kept { pub node: str, pub attempt: u32, pub commit: str, pub text: str }
+
+/// What attempts at `node` had when they were interrupted, a sentence for each.
+pub fn Swarm.kept_by(s: Swarm, node: str) -> str {
+    let out = ""
+    for k in s.kept {
+        if k.node != node { continue }
+        out.push(" Attempt ${k.attempt} was interrupted; ${if k.commit.is_empty() { k.text.clone() } else { "what it had by then is commit ${k.commit}" }}.")
+    }
+    out
+}
+
+pub fn NodeState.is_live(s: NodeState) -> bool { s is .Preparing | .Running | .Sealing }
+pub fn NodeState.is_over(s: NodeState) -> bool { s is .Done | .Failed | .Skipped }
+pub fn NodeState.word(s: NodeState) -> str {
+    match s {
+        .Waiting => "waiting", .Preparing => "preparing", .Running => "running", .Sealing => "sealing",
+        .Done => "done", .Failed => "failed", .Skipped => "skipped",
+    }
+}
+
+pub fn to_micros(usd: f64) -> u64 { if usd > 0.0 { (usd * 1000000.0 + 0.5).to_u64() } else { 0 } }
+
+/// Dollars, with as many decimals as say something and at least two: `0.05`, `0.0042`.
+pub fn usd(micros: u64) -> str {
+    let part = "${micros % 1_000_000}"
+    while part.len() < 6 { part = "0$part" }
+    while part.len() > 2 && part.ends_with("0") { part = part[0..part.len() - 1].clone() }
+    "${micros / 1_000_000}.$part"
+}
+
+/// Whether `key` can name a node: it becomes part of a folder and of a git ref, and folders on a Mac
+/// ignore case.
+pub fn is_node_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 40 || key.starts_with("-") { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_') { return false }
+    }
+    true
+}
+
+/// What is wrong with a plan, or empty. A node may only point at nodes above it, so there is never a
+/// cycle.
+pub fn plan_problem(p: Plan) -> str {
+    if p.name.trim().is_empty() { return "Give the swarm a name." }
+    if p.nodes.len() == 0 { return "A swarm needs at least one node." }
+    if p.nodes.len() > MAX_NODES { return "A swarm can have $MAX_NODES nodes at most." }
+    if p.cap == 0 { return "per_attempt has to be more than 0." }
+    if p.budget == 0 { return "budget has to be more than 0." }
+    if p.slots == 0 || p.minutes == 0 { return "slots and minutes have to be at least 1." }
+    if p.minutes > 1440 { return "minutes can be 1440 at most." }
+    let above: Vec<str> = []
+    for n in p.nodes {
+        if !is_node_key(n.key) { return "\"${n.key}\" can't name a node: use small letters, digits, dashes and underscores, 40 at most." }
+        if above.contains(n.key) { return "Two nodes are called ${n.key}." }
+        if n.brief.trim().is_empty() { return "${n.key} has no brief." }
+        if !n.base.is_empty() && !above.contains(n.base) { return "${n.key} starts from ${n.base}, which is not a node above it." }
+        let seen: Vec<str> = []
+        for r in n.read {
+            if !above.contains(r) { return "${n.key} reads $r, which is not a node above it." }
+            if r == n.base || seen.contains(r) { return "${n.key} names $r twice." }
+            seen.push(r.clone())
+        }
+        if n.at_least > upstream(n).len() { return "${n.key} wants ${n.at_least} to succeed but waits for only ${upstream(n).len()}." }
+        above.push(n.key.clone())
+    }
+    ""
+}
+
+/// The nodes `n` waits for.
+pub fn upstream(n: NodeSpec) -> Vec<str> {
+    let out: Vec<str> = []
+    if !n.base.is_empty() { out.push(n.base.clone()) }
+    for r in n.read { out.push(r.clone()) }
+    out
+}
+
+pub fn Swarm.new(id: str, plan: Plan) -> Swarm {
+    let nodes: Vec<Node> = []
+    for n in plan.nodes {
+        nodes.push(Node { spec: n.clone(), state: .Waiting, attempt: 0, session: 0, base: "", given: [], missing: [], commit: "", result: "", micros: 0 })
+    }
+    Swarm { id: id.clone(), plan: plan.clone(), nodes: move nodes, spent: 0, cancelled: false, ended: false, taken: false, report: "", stuck: false, kept: [] }
+}
+
+pub fn Swarm.node_at(s: Swarm, key: str) -> Option<u64> {
+    for i in 0..s.nodes.len() { if s.nodes[i].spec.key == key { return .Some(i) } }
+    .None
+}
+
+pub fn Swarm.live(s: Swarm) -> u64 {
+    let n: u64 = 0
+    for x in s.nodes { if x.state.is_live() { n += 1 } }
+    n
+}
+
+/// Applies one event. False, changing nothing, when it does not fit the state, such as a late word
+/// from an attempt that was already given up.
+pub fn Swarm.apply(mut s: Swarm, e: Event) -> bool {
+    if e.ev == "taken" { if !s.ended { return false }; s.taken = true; return true }
+    if s.ended { return false }
+    if e.ev == "cancelled" { s.cancelled = true; return true }
+    if e.ev == "ended" {
+        for n in s.nodes { if !n.state.is_over() { return false } }
+        s.ended = true
+        s.report = e.text.clone()
+        return true
+    }
+    let .Some(i) = s.node_at(e.node) else { return false }
+    let was = s.nodes[i].state
+    if e.ev == "kept" {
+        if e.attempt == 0 || e.attempt > s.nodes[i].attempt { return false }
+        for k in mut s.kept {
+            if k.node != e.node || k.attempt != e.attempt { continue }
+            // A folder that could not be committed the first time may be later.
+            if !k.commit.is_empty() || e.commit.is_empty() { return false }
+            k.commit = e.commit.clone()
+            return true
+        }
+        s.kept.push(Kept { node: e.node.clone(), attempt: e.attempt, commit: e.commit.clone(), text: e.text.clone() })
+        return true
+    }
+    if e.ev == "skipped" {
+        if !(was is .Waiting) { return false }
+        s.nodes[i].state = .Skipped
+        s.nodes[i].result = e.text.clone()
+        return true
+    }
+    if e.ev == "started" {
+        if !(was is .Waiting) || e.attempt != s.nodes[i].attempt + 1 { return false }
+        s.nodes[i].state = .Preparing
+        s.nodes[i].attempt = e.attempt
+        s.nodes[i].session = e.session
+        s.nodes[i].base = e.commit.clone()
+        s.nodes[i].given = e.given.clone()
+        s.nodes[i].missing = e.failed.clone()
+        return true
+    }
+    if !was.is_live() || e.attempt != s.nodes[i].attempt { return false }
+    if e.ev == "running" { s.nodes[i].state = .Running; return true }
+    if e.ev == "sealing" { s.nodes[i].state = .Sealing; return true }
+    let ends = if e.ev == "done" { NodeState.Done } else if e.ev == "failed" { NodeState.Failed } else if e.ev == "cut" { NodeState.Waiting } else { return false }
+    s.nodes[i].state = ends
+    s.nodes[i].micros += e.micros
+    s.spent += e.micros
+    if e.ev != "cut" {
+        s.nodes[i].commit = e.commit.clone()
+        s.nodes[i].result = e.text.clone()
+    }
+    true
+}
+
+pub enum Step {
+    /// Nothing to do until something ends.
+    Wait,
+    Skip { node: u64, why: str },
+    Start(u64),
+    End,
+}
+
+/// Why node `i` can't run, or `.None` when it may. Only asked once everything it waits for is over.
+priv fn Swarm.blocked_by(s: Swarm, i: u64) -> Option<str> {
+    let up = upstream(s.nodes[i].spec)
+    let good: u64 = 0
+    let bad: Vec<str> = []
+    for key in up {
+        if s.node_at(key) is .Some(k) {
+            if s.nodes[k].state is .Done { good += 1; continue }
+            bad.push("$key was ${s.nodes[k].state.word()}: ${gist(s.nodes[k].result)}")
+            if key == s.nodes[i].spec.base { return .Some("it starts from $key, and ${bad[bad.len() - 1]}") }
+        }
+    }
+    let need = if s.nodes[i].spec.at_least == 0 { up.len() } else { s.nodes[i].spec.at_least }
+    if good >= need { .None } else { .Some("$good of ${up.len()} succeeded and it needs $need; ${std.text.join(bad, "; ")}") }
+}
+
+/// What to do next. `runs` is how many runs are going in every swarm together; `preparing` says that
+/// some run is making a worktree in the same repository, which git can't do two of at once.
+pub fn Swarm.next(s: Swarm, runs: u64, preparing: bool) -> Step {
+    if s.ended || s.stuck { return .Wait }
+    let over: u64 = 0
+    let live = s.live()
+    let ready: Option<u64> = .None
+    for i in 0..s.nodes.len() {
+        let st = s.nodes[i].state
+        if st.is_over() { over += 1; continue }
+        if !(st is .Waiting) { continue }
+        if s.cancelled { return .Skip { node: i, why: "the swarm was cancelled" } }
+        let can = true
+        for key in upstream(s.nodes[i].spec) {
+            if s.node_at(key) is .Some(k) && !s.nodes[k].state.is_over() { can = false }
+        }
+        if !can { continue }
+        if s.blocked_by(i) is .Some(why) { return .Skip { node: i, why } }
+        if ready is .None { ready = .Some(i) }
+    }
+    if over == s.nodes.len() { return .End }
+    let .Some(i) = ready else { return .Wait }
+    // Every live run may still use its whole cap.
+    if s.spent + (live + 1) * s.plan.cap > s.plan.budget {
+        if live > 0 { return .Wait }
+        return .Skip { node: i, why: "the budget can't cover a full run: $$${usd(s.spent)} of $$${usd(s.plan.budget)} is used and a run may cost $$${usd(s.plan.cap)}" }
+    }
+    if live >= s.plan.slots || runs >= MAX_RUNS || preparing { return .Wait }
+    .Start(i)
+}
+
+/// The event that starts node `i` in `session`: the commit it starts from and the ones it is given.
+pub fn Swarm.start_event(s: Swarm, i: u64, session: u32) -> Event {
+    let n = s.nodes[i].spec.clone()
+    let base = s.plan.base.clone()
+    if s.node_at(n.base) is .Some(k) { base = s.nodes[k].commit.clone() }
+    let given: Vec<Given> = []
+    let failed: Vec<str> = []
+    for key in upstream(n) {
+        if s.node_at(key) is .Some(k) {
+            if s.nodes[k].state is .Done { given.push(Given { node: key.clone(), commit: s.nodes[k].commit.clone(), result: s.nodes[k].result.clone() }) }
+            else { failed.push(key.clone()) }
+        }
+    }
+    Event { ev: "started", node: n.key.clone(), attempt: s.nodes[i].attempt + 1, session, commit: base, given: move given, failed: move failed }
+}
+
+pub fn gist(text: str) -> str {
+    for l in text.lines() { if !l.trim().is_empty() { return if l.len() > 300 { "${l[0..l.floor_char_boundary(300)]}..." } else { l.trim().clone() } } }
+    ""
+}
+
+/// The one report the conductor gets.
+pub fn Swarm.summary(s: Swarm) -> str {
+    let good: u64 = 0
+    let list = ""
+    for n in s.nodes {
+        if n.state is .Done { good += 1 }
+        list.push("\n- ${n.spec.key}: ${n.state.word()}")
+        if n.state is .Done { list.push(", commit ${n.commit}") }
+        if !n.result.trim().is_empty() { list.push(". ${gist(n.result)}") }
+        if n.state is .Failed && !n.commit.is_empty() { list.push(" What it left is commit ${n.commit}.") }
+        list.push(s.kept_by(n.spec.key))
+    }
+    let how = if s.cancelled { "was cancelled" } else if good == s.nodes.len() { "finished" } else { "ended without finishing everything" }
+    "The swarm \"${s.plan.name}\" (${s.id}) in ${base_name(s.plan.repo)} $how: $good of ${s.nodes.len()} nodes done, up to $$${usd(s.spent)} of $$${usd(s.plan.budget)} spent.$list\nNothing in the project's own folder was changed; the results are git commits there."
+}
+
+/// One event as a log line.
+pub fn event_line(e: Event) -> str { "${std.json.encode(e)}\n" }
+
+/// A log read back: its whole events, how many bytes they take, and whether a whole line made no
+/// sense. A last line without its end is what a crash in mid-write leaves, and is left out.
+pub struct Log { pub events: Vec<Event>, pub len: u64, pub damaged: bool }
+
+pub fn read_log(text: str) -> Log {
+    let out = Log { events: [], len: 0, damaged: false }
+    while out.len < text.len() {
+        let end = text.find_from("\n", out.len) ?? text.len()
+        if end == text.len() { break }
+        let e: Option<Event> = try { .Some(std.json.decode<Event>(text[out.len..end])?) } catch { std.json.Bad { .. } => .None }
+        if e is .Some(x) { out.events.push(x) } else { out.damaged = true; break }
+        out.len = end + 1
+    }
+    out
+}
+
+/// The swarm a log describes. `.None` when the log does not add up, which nothing should be run from.
+pub fn replay(id: str, log: Log) -> Option<Swarm> {
+    if log.damaged || log.events.len() == 0 || log.events[0].ev != "created" { return .None }
+    let .Some(plan) = log.events[0].plan.clone() else { return .None }
+    let s = Swarm.new(id, plan)
+    for i in 1..log.events.len() { if !s.apply(log.events[i]) { return .None } }
+    .Some(move s)
+}
+
+pub fn swarm_dir(home: str, id: str) -> str { std.path.join(home, "swarms/$id") }
+pub fn log_path(home: str, id: str) -> str { std.path.join(home, "swarms/$id/log.jsonl") }
+pub fn worktree_path(home: str, id: str, node: str, attempt: u32) -> str { std.path.join(home, "worktrees/$id/$node-$attempt") }
+pub fn artifact_ref(id: str, node: str, attempt: u32) -> str { "refs/orchex/$id/$node/$attempt" }
+
+/// Whether `id` is one Orchex gives out: `s` and a number.
+pub fn is_swarm_id(id: str) -> bool { let n = swarm_number(id); n > 0 && id == "s$n" }
+/// The number in a swarm's id, or 0.
+pub fn swarm_number(id: str) -> u64 { if id.starts_with("s") { std.text.parse_u64(id[1..id.len()]) ?? 0 } else { 0 } }
+
+/// What a node's agent is told.
+pub fn node_brief(swarm: str, node: str, brief: str, base: str, given: Vec<Given>, failed: Vec<str>) -> str {
+    let out = "You are working alone on one task of a larger piece of work called \"$swarm\". Your task is \"$node\".\n\n${brief.trim()}\n"
+    out.push("\nYou are in your own copy of the project, a git worktree. Change files only here. Whatever you leave in it becomes your result: you don't need to commit. Nobody can answer questions, so decide and carry on.\n")
+    let shown = ""
+    for g in given {
+        let what = if g.commit == base { "Your copy already starts from it." } else { "It is NOT in your copy. See it with: git show ${g.commit}" }
+        shown.push("\n- ${g.node}, commit ${g.commit}. $what")
+        if !g.result.trim().is_empty() { shown.push(" It reported: ${g.result.trim()}") }
+    }
+    if !shown.is_empty() { out.push("\nEarlier tasks your work builds on:$shown\n") }
+    if failed.len() > 0 { out.push("\nThese earlier tasks failed, so there is nothing from them: ${std.text.join(failed, ", ")}\n") }
+    out.push("\nEnd with a short reply that stands on its own: what you changed and what is still open.")
+    out
+}

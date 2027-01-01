@@ -1,0 +1,37 @@
+namespace orchex
+
+test "focus holds other projects' reports and gives them back later" {
+    let all: Vec<Report> = [Report { sid: 1, project: 5, text: "a" }, Report { sid: 2, project: 6, text: "b" }]
+    let got = take_reports(mut all, 5)
+    assert got.len() == 1 && got[0].text == "a"
+    assert all.len() == 1 && all[0].text == "b"
+    assert take_reports(mut all, 0).len() == 1
+    assert all.len() == 0
+}
+
+test "the harness is found behind env and arguments" {
+    assert harness_of("pi --model x/y") == "pi"
+    assert harness_of("env A=1 B=2 /opt/bin/claude --model opus") == "claude"
+    assert harness_of("") == ""
+}
+
+test "a new project's name cannot leave the code folder" {
+    for bad in ["", "..", ".x", "a/b", "/a", "a b", "-rf", "é"] { assert !is_folder_name(bad) }
+    for good in ["app", "my-app_2.0"] { assert is_folder_name(good) }
+}
+
+test "text is cut on whole characters" {
+    assert tail("aéb", 2) == "b"
+    assert tail("aéb", 3) == "éb"
+    assert last_lines("a\n\nb\n  \nc\n", 2) == "b\nc\n"
+    assert clean_title(" fix\x1b[31m the é thing that is long") == "fix[31m the thing that is"
+    assert clean_title("Create the Hello index page now") == "Create the Hello index"
+    assert title_topic("✳ Claude Code", Harness { name: "claude", title: "Claude Code" }) == ""
+    assert title_topic("⠐ Fix login redirect", Harness { name: "claude", title: "Claude Code" }) == "Fix login redirect"
+}
+
+test "the brief carries notes only when there are some" {
+    assert !brief("p", "do it", " \n", true).contains("Decisions")
+    assert brief("p", "do it", "- use x", false).contains("- use x")
+    assert brief("p", "do it", "", true).contains("report tool")
+}

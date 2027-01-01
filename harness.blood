@@ -1,0 +1,481 @@
+/// The registry of harnesses: the programs agents run in, and how to start each, go on with a
+/// conversation, and tell when it is busy, asking or done. All of that is data. The entries below
+/// and the person's own in `~/.orchex/harnesses` have the same form, so a new one needs no code.
+namespace orchex
+
+/// What each key means is in the README, under "Harnesses". Put a new entry after the others.
+pub const HARNESSES: str = r#"
+[claude]
+title = Claude Code
+command = claude
+args = --settings "$ORCHEX_HOME/claude-hooks.json"
+prompt = "$ORCHEX_TASK"
+model = --model $MODEL
+effort = --effort $EFFORT
+resume = --resume $ID
+copy = --resume $ID --fork-session
+last = --continue
+past = claude
+trust = claude
+titles = yes
+reports = hooks
+hook.ready = SessionStart
+hook.working = UserPromptSubmit
+hook.settled = Stop
+hook.waiting = Notification
+hook.waiting.only = permission_prompt|agent_needs_input|elicitation_dialog
+hook.asked = prompt
+hook.reply = last_assistant_message
+hook.why = message
+smoke = -p "$PROMPT" --no-session-persistence
+checked = 2.1.358
+install = curl -fsSL https://claude.ai/install.sh | bash
+
+[pi]
+title = Pi
+command = pi
+args = -e "$ORCHEX_HOME/pi-extension.ts"
+prompt = "$ORCHEX_TASK"
+model = --model $MODEL
+effort = --thinking $EFFORT
+resume = --session $ID
+last = --continue
+past = pi
+conductor = --no-builtin-tools --session-id orchex-conductor
+reports = extension
+smoke = -p --no-session "$PROMPT"
+checked = 1.12.0
+install = curl -fsSL https://pi.dev/install.sh | sh
+
+# Tried through OpenRouter. What its screen says is from its source.
+[codex]
+title = Codex CLI
+command = codex
+prompt = "$ORCHEX_TASK"
+model = --model $MODEL
+effort = --config model_reasoning_effort=$EFFORT
+resume = resume $ID
+last = resume --last
+reports = screen
+busy = esc to interrupt
+asks = Would you like to run the following command? | Would you like to make the following edits? | Would you like to grant these permissions? | Do you want to approve network access to | Trust and continue | Sign in with ChatGPT
+skip = ? for shortcuts | context left | Session renamed to | from the person's main chat in | Ask Codex to do anything | · ~/ | · /
+checked = 0.153.4
+smoke = exec --skip-git-repo-check --ephemeral "$PROMPT"
+install = curl -fsSL https://chatgpt.com/codex/install.sh | sh
+
+# From its documentation; nobody has run it under Orchex yet. Since June 2026 Google lets only paid
+# and enterprise keys use it and points others to Antigravity. Its hooks go in the file for system
+# defaults, which every setting of the person's own still overrides.
+[gemini]
+title = Gemini CLI
+command = gemini
+env = GEMINI_CLI_SYSTEM_DEFAULTS_PATH="$ORCHEX_HOME/gemini-hooks.json"
+prompt = --prompt-interactive "$ORCHEX_TASK"
+model = --model $MODEL
+resume = --resume $ID
+last = --resume latest
+reports = hooks
+hook.ready = SessionStart
+hook.working = BeforeAgent
+hook.settled = AfterAgent
+hook.waiting = Notification
+hook.waiting.only = ToolPermission
+hook.asked = prompt
+hook.reply = prompt_response
+hook.why = message
+smoke = --skip-trust -p "$PROMPT"
+install = npm install -g @google/gemini-cli
+
+# Not run under Orchex yet. What its screen says, and the wait before enter, are from AWS Labs'
+# cli-agent-orchestrator, whose recordings of agy 1.5 are replayed in antigravity_tests.blood. Its
+# hooks could only go in files of the person's own, which Orchex leaves alone.
+[antigravity]
+title = Antigravity CLI
+command = agy
+prompt = --prompt-interactive "$ORCHEX_TASK"
+model = --model $MODEL
+effort = --effort $EFFORT
+resume = --conversation $ID
+last = --continue
+reports = screen
+lines = 12
+busy = esc to cancel | Press up to edit queued messages
+idle = ? for shortcuts
+asks = ↑/↓ Navigate | [y/n] | Allow once | Allow always | Do you want to allow | Do you want to run | Do you want to proceed | enter Confirm | enter Toggle | Yes, I trust this folder | How's the CLI experience so far
+answer = >
+skip = ▸ Thought | ● | Tip: | ? for shortcuts
+enter = 1500
+smoke = -p "$PROMPT"
+install = curl -fsSL https://antigravity.google/cli/install.sh | bash
+
+# It takes a model only in its config, so that comes in its environment. Without --standalone one
+# background service answers every session, with the environment of whoever started it first.
+[opencode]
+title = OpenCode
+command = opencode
+args = --standalone
+prompt = --prompt "$ORCHEX_TASK"
+model = OPENCODE_CONFIG_CONTENT='{"model":"$MODEL"}'
+effort = $MODEL#$EFFORT
+resume = --session $ID
+last = --continue
+reports = screen
+busy = esc interrupt | esc again to interrupt
+asks = Permission required
+idle = ctrl+p commands | Ask anything…
+answer = ┃
+skip = ┃ | ╹ | Build · | ctrl+p commands | █ | ▀
+checked = 2.7.0
+smoke = run --standalone "$PROMPT"
+install = npm install -g @opencode/cli
+"#
+
+/// One harness. Arguments are pieces of a shell line.
+@derive(Eq, Show)
+pub struct Harness {
+    pub name: str = "",
+    pub title: str = "",
+    /// The program, with anything that always comes with it.
+    pub command: str = "",
+    /// Arguments of every session, and `NAME=value` words for its environment.
+    pub args: str = "",
+    pub env: str = "",
+    /// How a task, a model and an effort are passed: with `$ORCHEX_TASK`, `$MODEL`, `$EFFORT`.
+    pub prompt: str = "\"$$ORCHEX_TASK\"",
+    pub model: str = "",
+    pub effort: str = "",
+    /// How conversation `$ID` is gone on with, how a copy of it is, and how the latest one is.
+    pub resume: str = "",
+    pub copy: str = "",
+    pub last: str = "",
+    /// Whose files past conversations are listed from, and whose list of trusted folders counts.
+    pub past: str = "",
+    pub trust: str = "",
+    /// Arguments of the main chat. Without them it can't be one.
+    pub conductor: str = "",
+    /// Whether its terminal title says what a conversation is about.
+    pub titles: bool = false,
+    /// How Orchex knows what it is doing: `extension`, `hooks`, `screen` or `none`.
+    pub reports: str = "none",
+    /// Its events, for `hooks`, and the fields of their JSON that matter.
+    pub on_ready: str = "",
+    pub on_working: str = "",
+    pub on_settled: str = "",
+    pub on_waiting: str = "",
+    pub only: str = "",
+    pub asked: str = "",
+    pub reply: str = "",
+    pub why: str = "",
+    /// Words on its screen, for `screen`: while it works, while it asks, and in lines that are never
+    /// part of an answer.
+    pub busy: Vec<str> = [],
+    /// What it says when it is ready for more. Without this, not being busy is taken for it.
+    pub idle: Vec<str> = [],
+    pub asks: Vec<str> = [],
+    pub skip: Vec<str> = [],
+    /// How many lines at the bottom count for those.
+    pub lines: u64 = 25,
+    /// What starts the line that repeats the task: the answer is between that and the next rule.
+    pub answer_after: str = "",
+    /// Milliseconds between pasting a message and pressing enter.
+    pub enter: u64 = 150,
+    /// For `orchex doctor`; `install` is a command.
+    pub version: str = "--version",
+    pub help: str = "--help",
+    pub smoke: str = "",
+    pub checked: str = "",
+    pub install: str = "",
+}
+
+pub struct Registry { pub list: Vec<Harness>,
+    /// What is wrong with the person's file, a line each.
+    pub problems: Vec<str> }
+
+priv fn words_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.split(" | ") { let t = w.trim().clone(); if !t.is_empty() { out.push(t) } }
+    out
+}
+
+/// Sets one key. False when there is no such key.
+priv fn Harness.set(mut h: Harness, key: str, val: str) -> bool {
+    if key == "title" { h.title = val.clone() }
+    else if key == "command" { h.command = val.clone() }
+    else if key == "args" { h.args = val.clone() }
+    else if key == "env" { h.env = val.clone() }
+    else if key == "prompt" { h.prompt = val.clone() }
+    else if key == "model" { h.model = val.clone() }
+    else if key == "effort" { h.effort = val.clone() }
+    else if key == "resume" { h.resume = val.clone() }
+    else if key == "copy" { h.copy = val.clone() }
+    else if key == "last" { h.last = val.clone() }
+    else if key == "past" { h.past = val.clone() }
+    else if key == "trust" { h.trust = val.clone() }
+    else if key == "conductor" { h.conductor = val.clone() }
+    else if key == "titles" { h.titles = val == "yes" }
+    else if key == "reports" { h.reports = val.clone() }
+    else if key == "hook.ready" { h.on_ready = val.clone() }
+    else if key == "hook.working" { h.on_working = val.clone() }
+    else if key == "hook.settled" { h.on_settled = val.clone() }
+    else if key == "hook.waiting" { h.on_waiting = val.clone() }
+    else if key == "hook.waiting.only" { h.only = val.clone() }
+    else if key == "hook.asked" { h.asked = val.clone() }
+    else if key == "hook.reply" { h.reply = val.clone() }
+    else if key == "hook.why" { h.why = val.clone() }
+    else if key == "busy" { h.busy = words_of(val) }
+    else if key == "asks" { h.asks = words_of(val) }
+    else if key == "idle" { h.idle = words_of(val) }
+    else if key == "lines" { h.lines = std.text.parse_u64(val) ?? 0 }
+    else if key == "enter" { h.enter = std.text.parse_u64(val) ?? 0 }
+    else if key == "answer" { h.answer_after = val.clone() }
+    else if key == "skip" { h.skip = words_of(val) }
+    else if key == "version" { h.version = val.clone() }
+    else if key == "help" { h.help = val.clone() }
+    else if key == "smoke" { h.smoke = val.clone() }
+    else if key == "checked" { h.checked = val.clone() }
+    else if key == "install" { h.install = val.clone() }
+    else { return false }
+    true
+}
+
+/// What makes an entry unusable, or empty.
+pub fn Harness.problem(h: Harness) -> str {
+    if h.command.trim().is_empty() { return "command is empty" }
+    if h.reports != "extension" && h.reports != "hooks" && h.reports != "screen" && h.reports != "none" { return "reports has to be hooks, screen or none" }
+    if h.reports == "extension" && h.name != "pi" { return "only Pi has an extension; use hooks, screen or none" }
+    if h.reports == "hooks" && (h.on_ready.is_empty() || h.on_settled.is_empty()) { return "reports = hooks needs hook.ready and hook.settled" }
+    if h.reports == "screen" && h.busy.len() == 0 { return "reports = screen needs busy" }
+    if h.lines == 0 || h.lines > 60 { return "lines has to be a number from 1 to 60" }
+    if h.enter == 0 || h.enter > 10_000 { return "enter has to be a number of milliseconds from 1 to 10000" }
+    for (key, text, want) in [("prompt", h.prompt.clone(), "$$ORCHEX_TASK"), ("model", h.model.clone(), "$$MODEL"), ("effort", h.effort.clone(), "$$EFFORT"),
+        ("resume", h.resume.clone(), "$$ID"), ("copy", h.copy.clone(), "$$ID"), ("smoke", h.smoke.clone(), "$$PROMPT")] {
+        if !text.is_empty() && !text.contains(want) { return "$key has to contain $want" }
+    }
+    ""
+}
+
+/// Adds the entries in `text` to `all`. One that is there already changes only in the keys given.
+priv fn read_entries(mut all: Vec<Harness>, text: str) -> Vec<str> {
+    let bad: Vec<str> = []
+    let at: Option<u64> = .None
+    let n: u64 = 0
+    for raw in text.lines() {
+        n += 1
+        let line = raw.trim().clone()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("[") && line.ends_with("]") {
+            let name = line[1..line.len() - 1].trim().clone()
+            at = .None
+            if !is_folder_name(name) { bad.push("line $n: $line is not a name of letters, digits, dots and dashes"); continue }
+            for i in 0..all.len() { if all[i].name == name { at = .Some(i) } }
+            if at is .None {
+                all.push(Harness { name: name.clone(), title: name.clone(), command: name.clone() })
+                at = .Some(all.len() - 1)
+            }
+            continue
+        }
+        let eq = line.find("=") ?? line.len()
+        if eq == line.len() { bad.push("line $n: no = in \"$line\""); continue }
+        let key = line[0..eq].trim().clone()
+        let val = line[eq + 1..line.len()].trim().clone()
+        if at is .Some(i) { if !all[i].set(key, val) { bad.push("line $n: there is no key $key") } }
+        else { bad.push("line $n: $key comes before any [name]") }
+    }
+    bad
+}
+
+/// The built-in entries with the person's own on top. An entry that can't work is left out, or as it
+/// was built in, and said so.
+pub fn read_harnesses(own: str) -> Registry {
+    let base: Vec<Harness> = []
+    let problems = read_entries(mut base, HARNESSES)
+    let all = base.clone()
+    for p in read_entries(mut all, own) { problems.push(p.clone()) }
+    let list: Vec<Harness> = []
+    for i in 0..all.len() {
+        let why = all[i].problem()
+        if why.is_empty() { list.push(all[i].clone()); continue }
+        problems.push("[${all[i].name}]: $why")
+        if i < base.len() { list.push(base[i].clone()) }
+    }
+    Registry { list: move list, problems: move problems }
+}
+
+pub fn harnesses_path(home: str) -> str { std.path.join(home, "harnesses") }
+
+/// The entry for a command line, by its program. One nobody described can still be started.
+pub fn harness_for(list: Vec<Harness>, command: str) -> Harness {
+    let prog = harness_of(command)
+    for h in list { if harness_of(h.command) == prog { return h.clone() } }
+    for h in list { if h.name == prog { return h.clone() } }
+    Harness { name: prog.clone(), title: prog.clone(), command: command.clone(), version: "" }
+}
+
+/// Whether `s` is safe and sensible as a model or effort. Some come from the conductor, and they end
+/// up in a shell line.
+priv fn is_setting(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || "-_./:@+#[]() ,=~".contains(s[i..i + 1])
+        if !ok || (i == 0 && (b == '-' || b == ' ')) { return false }
+    }
+    !s.is_empty()
+}
+
+/// `command` with a model and an effort, either of which may be empty. A template that is a
+/// `NAME=value` goes before the program, and an effort with `$MODEL` in it is part of the model.
+pub fn Harness.tuned(h: Harness, command: str, model: str, effort: str) -> Result<str, str> {
+    let out = command.clone()
+    let named = model.clone()
+    let apart = effort.clone()
+    if !effort.is_empty() && h.effort.contains("$$MODEL") {
+        if model.is_empty() { return .Err("${h.title} takes an effort only together with a model.") }
+        if !is_setting(effort) { return .Err("\"$effort\" can't be an effort.") }
+        named = std.text.replace(std.text.replace(h.effort, "$$MODEL", model), "$$EFFORT", effort)
+        apart = ""
+    }
+    for (what, template, hole, val) in [("model", h.model.clone(), "$$MODEL", named), ("effort", h.effort.clone(), "$$EFFORT", apart)] {
+        if val.is_empty() { continue }
+        if template.is_empty() { return .Err("${h.title} takes no $what when it starts; set it in its own config.") }
+        if !is_setting(val) { return .Err("\"$val\" can't be a $what.") }
+        let filled = std.text.replace(template, hole, "'$val'")
+        if template.starts_with("-") || !(template.split(" ")[0]).contains("=") { out.push(" $filled") } else { out = "env $filled $out" }
+    }
+    .Ok(out)
+}
+
+/// The arguments that go on with conversation `id`, or with a copy of it where there is a way to.
+pub fn Harness.resume_args(h: Harness, id: str, copy: bool) -> str {
+    let t = if copy && !h.copy.is_empty() { h.copy.clone() } else { h.resume.clone() }
+    if t.is_empty() { "" } else { " ${std.text.replace(t, "$$ID", id)}" }
+}
+
+/// The shell line that starts a session. `command` is the agent's, `resume` from `resume_args`.
+pub fn Harness.line(h: Harness, command: str, resume: str, conductor: bool, task: bool) -> str {
+    let out = if h.env.is_empty() { "exec $command" } else { "exec env ${h.env} $command" }
+    if !h.args.is_empty() { out.push(" ${h.args}") }
+    out.push(resume)
+    if conductor { out.push(" ${h.conductor}") }
+    if task { out.push(" ${h.prompt}") }
+    out
+}
+
+/// Whether its reports come by themselves.
+pub fn Harness.talks(h: Harness) -> bool { h.reports != "none" }
+
+/// The program a command line runs, as written, past any `env` and `NAME=value`.
+pub fn program_of(command: str) -> str {
+    for word in command.split(" ") { if !word.is_empty() && word != "env" && !word.contains("=") { return word.clone() } }
+    ""
+}
+
+/// Where `program` is, or `.None` when there is none to run.
+/// `path` is the `PATH` to look in.
+pub fn which(program: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    if program.contains("/") { return if is_file(program) { .Some(program.clone()) } else { .None } }
+    for dir in path.split(":") {
+        let at = std.path.join(dir, program)
+        if !dir.is_empty() && is_file(at) { return .Some(at) }
+    }
+    .None
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.exists(path) ?? false) && !is_dir(path) }
+
+/// Why a session with this command would end at once, or empty. A program the shell has to work out
+/// is not looked for.
+pub fn Harness.missing(h: Harness, command: str, path: str) -> str needs { std.sys.Fs } {
+    let prog = program_of(command)
+    if prog.contains("$$") || prog.contains("~") || prog.contains("'") || prog.contains("\"") || prog.contains("\\") || which(prog, path) is .Some(_) { return "" }
+    "${h.title} is not installed here: there is no $prog${if prog.contains("/") { "" } else { " on the PATH" }}.${if h.install.is_empty() { "" } else { " To install it: ${h.install}" }}"
+}
+
+/// The settings that make a harness run `orchex hook` on its events. Claude Code and Gemini CLI read
+/// the same form.
+pub fn hooks_json(h: Harness, self_path: str) -> str {
+    let q = std.text.replace(self_path, "'", "'\\''")
+    let cmd = std.json.encode("'$q' hook")
+    let out = ""
+    for (event, only) in [(h.on_ready.clone(), ""), (h.on_working.clone(), ""), (h.on_settled.clone(), ""), (h.on_waiting.clone(), h.only.clone())] {
+        if event.is_empty() { continue }
+        if !out.is_empty() { out.push(",") }
+        let on = if only.is_empty() { "" } else { "\"matcher\":${std.json.encode(only)}," }
+        out.push("${std.json.encode(event)}:[{$on\"hooks\":[{\"type\":\"command\",\"command\":$cmd}]}]")
+    }
+    "{\"hooks\":{$out}}\n"
+}
+
+/// What one of a harness's events means to the daemon.
+pub fn hook_call(h: Harness, v: std.json.Value) -> Call {
+    let event = get_text(v, "hook_event_name")
+    if event == h.on_settled { Call { op: "settled", text: get_text(v, h.reply) } }
+    else if event == h.on_waiting { Call { op: "waiting", text: get_text(v, h.why) } }
+    else if event == h.on_ready { Call { op: "ready" } }
+    else { Call { op: "working", text: get_text(v, h.asked) } }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Seen { Busy, Asking, Quiet,
+    /// It says none of what it should: another dialog, or other words since an upgrade.
+    Unclear }
+
+/// What the end of a program's screen says it is doing. Words are found across a line break, as a
+/// narrow window wraps them.
+pub fn Harness.seen(h: Harness, screen: str) -> Seen {
+    let flat = ""
+    for w in std.text.replace(last_lines(screen, h.lines), "\n", " ").split(" ") { if !w.is_empty() { flat.push(w); flat.push(" ") } }
+    for a in h.asks { if flat.contains(a) { return .Asking } }
+    for b in h.busy { if flat.contains(b) { return .Busy } }
+    for r in h.idle { if flat.contains(r) { return .Quiet } }
+    if h.idle.len() > 0 { return .Unclear }
+    .Quiet
+}
+
+/// Whether `l` is a line drawn across the window.
+priv fn is_rule(l: str) -> bool {
+    let n: u64 = 0
+    for c in l.trim().chars() { if c != 0x2500 { return false }; n += 1 }
+    n >= 20
+}
+
+/// A program's last answer, from its screen and what scrolled off it.
+pub fn Harness.answer(h: Harness, screen: str) -> str {
+    let lines: Vec<str> = []
+    for l in screen.lines() { lines.push(l.clone()) }
+    let from: u64 = 0
+    let before = ""
+    // One that is a line drawn beside the task is beside the box to type in too, at the very end, so
+    // it counts only once something else follows.
+    let drawn = h.answer_after.starts_with("│") || h.answer_after.starts_with("┃")
+    let box: u64 = 0
+    for i in 0..lines.len() {
+        if drawn {
+            if lines[i].trim().starts_with(h.answer_after) { box = i + 1 }
+            else if box > 0 && !h.tidy(lines[i]).trim().is_empty() { from = box; box = 0 }
+        } else if !h.answer_after.is_empty() && lines[i].starts_with("${h.answer_after} ") && lines[i].trim() != h.answer_after { from = i + 1 }
+        // A program repeats its task, and this is where one from the main chat ends.
+        if "$before ${lines[i].trim()}".contains(BRIEF_END) && !before.contains(BRIEF_END) { from = i + 1 }
+        before = lines[i].trim().clone()
+    }
+    let out = ""
+    for i in from..lines.len() {
+        if !h.answer_after.is_empty() && from > 0 && is_rule(lines[i]) { break }
+        out.push(lines[i])
+        out.push("\n")
+    }
+    out = h.tidy(out)
+    if out.is_empty() { h.tidy(screen) } else { out }
+}
+
+/// The end of a screen without the program's frame and the lines that never are part of an answer.
+pub fn Harness.tidy(h: Harness, screen: str) -> str {
+    let out = ""
+    for l in last_lines(screen, 40).lines() {
+        let keep = false
+        for c in l.chars() { if c > 32 && !(c >= 0x2500 && c < 0x25a0) { keep = true } }
+        for s in h.skip { if l.contains(s) { keep = false } }
+        if keep { out.push(l); out.push("\n") }
+    }
+    out
+}

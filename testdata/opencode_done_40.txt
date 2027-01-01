@@ -1,0 +1,20 @@
+   New session                   +
+    The lighthouse keeper counted the
+    waves aloud each night, naming them
+    after ships he had lost. On the
+    fortieth wave, a gull landed on his
+    shoulder, salt-crusted and
+    unafraid, and he decided that
+    counting was its own kind of
+    company.
+
+    Build · DeepSeek V4.1 Flash 1017 ·
+    1.8s · 312.1 tok/s
+
+ ┃
+ ┃
+ ┃
+ ┃ DeepSeek V4.1 Flash 1017 · low
+ ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+ ~/app:main             ctrl+p commands
+

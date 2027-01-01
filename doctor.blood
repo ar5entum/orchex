@@ -1,0 +1,160 @@
+/// `orchex doctor`: whether each harness is there, which version it is, whether it still has the
+/// options its entry uses, and, for one named, whether it answers.
+namespace orchex
+
+priv const ASKED: str = "Reply with the single word READY and nothing else."
+
+/// What is known of each harness's program: `name` is its version, `name.program` the file that had
+/// it, and `name.answered` the version that last answered doctor.
+pub fn versions_path(home: str) -> str { std.path.join(home, "harness-versions") }
+
+pub fn config_value(text: str, name: str) -> str {
+    let out = ""
+    for raw in text.lines() { if config_line(raw) is .Some((key, val)) && key == name { out = val } }
+    out
+}
+
+/// Which file `path` is now: where it really is, its size and when it was written. An upgrade
+/// changes at least one.
+pub fn stamp_of(path: str) -> str needs { std.sys.Fs } {
+    try {
+        let real = std.sys.Fs.resolve(path)?
+        "$real ${std.sys.Fs.stat(real)?.len} ${changed_at(real)}"
+    } catch { std.sys.IoError { .. } => "" }
+}
+
+/// Finds the version of the program session `sid` was just started with, and writes it down. The
+/// daemon runs this apart from itself, as it can take seconds.
+pub fn note_version(home: str, sid: u32, name: str, program: str, stamp: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net }
+{
+    // Not while the session itself is starting.
+    std.sys.Clock.sleep(std.time.Duration { ns: 3_000_000_000 })
+    let h = harness_for(read_harnesses(read_or_empty(harnesses_path(home))).list, name)
+    let ran = run_alone("'${std.text.replace(program, "'", "'\\''")}' ${h.version}", home, 15)
+    if !ran.ok || stamp_of(program) != stamp { return }
+    let version = version_in(if ran.out.trim().is_empty() { ran.err } else { ran.out })
+    let path = versions_path(home)
+    let _ = save_text(path, set_config(read_or_empty(path), [(name.clone(), version.clone()), ("$name.program", stamp.clone())]))
+    let _ = call_daemon(home, sid, Call { op: "version", text: version })
+}
+
+/// Runs a harness by itself: nothing on its input, nothing of Orchex's in its environment.
+priv fn run_alone(line: str, dir: str, seconds: u64) -> Ran needs { std.sys.Env, std.sys.Process } {
+    let env: Vec<str> = []
+    for kv in plain_env() { if !kv.starts_with("CLAUDECODE=") && !kv.starts_with("CLAUDE_CODE_ENTRYPOINT=") && !kv.starts_with("CLAUDE_CODE_SESSION_ID=") { env.push(kv.clone()) } }
+    env.push("PROMPT=$ASKED")
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "exec $line </dev/null")
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(env)
+    cmd.timeout_ns = seconds * 1_000_000_000
+    try {
+        let r = std.sys.Process.run_status(cmd)?
+        Ran { ok: r.status is .Code { code: 0 }, out: r.stdout, err: r.stderr }
+    } catch { e => Ran { ok: false, out: "", err: if e.kind is .TimedOut { "it did not finish in $seconds seconds" } else { "$e" } } }
+}
+
+/// The first thing in `text` that looks like a version, or its first line.
+pub fn version_in(text: str) -> str {
+    for raw in text.split("\n") {
+        for w in raw.split(" ") {
+            let v = if w.starts_with("v") { w[1..w.len()].clone() } else { w.clone() }
+            if v.contains(".") && v.byte(0) >= '0' && v.byte(0) <= '9' { return v.trim().clone() }
+        }
+    }
+    last_lines(text, 1).trim().clone()
+}
+
+/// The long options an entry uses that `help` does not mention.
+pub fn lost_options(h: Harness, help: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in [h.args.clone(), h.prompt.clone(), h.model.clone(), h.effort.clone(), h.resume.clone(), h.copy.clone(), h.last.clone(), h.conductor.clone()] {
+        // What follows a subcommand is in that one's help, not in this.
+        if !part.starts_with("-") { continue }
+        for w in part.split(" ") {
+            let end = w.find("=") ?? w.len()
+            let name = w[0..end].clone()
+            if name.starts_with("--") && !help.contains(name) && !out.contains(name) { out.push(name) }
+        }
+    }
+    out
+}
+
+/// One harness in a few lines, and whether all is well with it.
+priv fn examine(home: str, h: Harness, command: str, smoke: bool) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let prog = program_of(command)
+    let path = std.sys.Env.var("PATH") ?? ""
+    if !h.missing(command, path).is_empty() {
+        let how = if h.install.is_empty() { "" } else { "    to install it: ${h.install}\n" }
+        return ("${h.name}: not installed, there is no $prog\n$how", false)
+    }
+    if h.version.is_empty() { return ("$prog: nothing describes it; write an entry in ${harnesses_path(home)}\n", false) }
+    let ok = true
+    let ran = run_alone("$command ${h.version}", home, 15)
+    let version = version_in(if ran.out.trim().is_empty() { ran.err } else { ran.out })
+    if !ran.ok { return ("${h.name}: $prog is there but does not start: ${tail(last_lines("${ran.err}\n${ran.out}", 3).trim(), 300)}\n", false) }
+    let out = "${h.name}: ${h.title} $version, ${which(prog, path) ?? prog}\n"
+    let reports = if h.reports == "extension" { "reports with its own tool" } else if h.reports == "hooks" { "reports through its hooks" } else if h.reports == "screen" { "reports are read from its screen" } else { "can't report back" }
+    out.push("    $reports; ${if h.checked.is_empty() { "its entry has not been tried with the real program" } else if h.checked == version { "its entry was made with this version" } else { "its entry was made with ${h.checked}" }}\n")
+    let before = config_value(read_or_empty(versions_path(home)), "${h.name}.answered")
+    if !before.is_empty() && before != version { out.push("    it has changed since it last answered here, as $before\n") }
+    let help = run_alone("$command ${h.help}", home, 15)
+    if help.ok {
+        let lost = lost_options(h, "${help.out}${help.err}")
+        if lost.len() > 0 {
+            ok = false
+            out.push("    its help no longer mentions")
+            for l in lost { out.push(" $l") }
+            out.push(", which Orchex starts it with\n")
+        }
+    }
+    if !smoke { return (out, ok) }
+    if h.smoke.is_empty() { out.push("    its entry has no smoke line, so it was not asked anything\n"); return (out, ok) }
+    let said = run_alone("$command ${h.smoke}", home, 120)
+    if said.ok && said.out.lower().contains("ready") {
+        out.push("    it was asked for one word and answered\n")
+        let _ = save_text(versions_path(home), set_config(read_or_empty(versions_path(home)), [("${h.name}.answered", version)]))
+    } else {
+        ok = false
+        out.push("    it was asked for one word and did not give it: ${tail(last_lines("${said.out}\n${said.err}", 5).trim(), 500)}\n")
+    }
+    (out, ok)
+}
+
+/// 0 when the one named works or, without a name, when every one in use does.
+pub fn doctor(home: str, name: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let _ = try { std.sys.Fs.make_dir_all(home)?; true } catch { std.sys.IoError { .. } => false }
+    let reg = read_harnesses(read_or_empty(harnesses_path(home)))
+    let fine = true
+    for p in reg.problems { fine = false; say("${harnesses_path(home)}: $p\n") }
+    let agents = load_agents(home, "", std.sys.Env.var("PATH") ?? "")
+    if !name.is_empty() {
+        let cmd = match agents.find(name) { .Ok(c) => c, .Err(why) => { std.sys.Stdio.eprintln("orchex doctor: $why"); return 1 } }
+        let (text, ok) = examine(home, harness_for(reg.list, cmd), cmd, true)
+        say(text)
+        return if ok && fine { 0 } else { 1 }
+    }
+    // What is in use has to work; the rest is only good to know.
+    let used: Vec<(str, str)> = [("new sessions", agents.default.clone())]
+    let main = DEFAULT_CONDUCTOR
+    for raw in read_or_empty(std.path.join(home, "config")).lines() {
+        if config_line(raw) is .Some((key, val)) && key == "conductor" { main = val }
+    }
+    used.push(("the main chat", main))
+    for dir in read_or_empty(std.path.join(home, "projects")).lines() {
+        let here = load_agents(home, dir, std.sys.Env.var("PATH") ?? "")
+        if !here.skipped.is_empty() { fine = false; say("${base_name(dir)}: ${here.passed_over()}\n") }
+        if here.own { used.push((base_name(dir), here.default.clone())) }
+    }
+    for h in reg.list {
+        let (text, ok) = examine(home, h, h.command, false)
+        say(text)
+        for (what, agent) in used {
+            if agents.harness(agent).name == h.name { say("    runs $what\n"); if !ok { fine = false } }
+        }
+    }
+    say("orchex doctor <name> also asks one for a word, which its own account pays for.\n")
+    if fine { 0 } else { 1 }
+}

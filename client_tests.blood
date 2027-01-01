@@ -1,0 +1,604 @@
+namespace orchex
+
+priv fn plain_ui(cols: u64, rows: u64) -> Ui {
+    Ui {
+        sock: -1, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), home: "",
+        state: State {
+            projects: [ProjectInfo { id: 1, name: "app", dir: "/app" }, ProjectInfo { id: 2, name: "web", dir: "/web" }],
+            sessions: [SessionInfo { id: 9, project: 0, name: "conductor", kind: "conductor", alive: true }],
+        },
+        views: [], focus: .Side, split: .Hidden, float_in: 0, back: .Main, floats: [], sizes: [], sizes_kept: [], sizes_was: [], dragging: false, mode: .Normal, sel: 0, open: 0, told_open: 0, shell_asked: [], shell_failed: [], input: "", pick: 0,
+        before: "", notice: "", agents: parse_agents("", [], ""), known: [], want: "", greeted: true, outdated: false,
+        themes: [], theme: blood_dark(), settings: parse_settings(""), quit: false, lost: false, cols, rows, now: 0,
+    }
+}
+
+priv fn row_text(g: terminal.Grid, row: u64) -> str {
+    let out = ""
+    for x in 0u64..20 { out.push(terminal.cell_text(g, x, row)) }
+    out
+}
+
+/// Adds projects until the list has `lines` rows.
+priv fn fill_list(mut u: Ui, lines: u64) {
+    let id: u32 = 100
+    while tree(u.state).len() < lines {
+        id += 1
+        u.state.projects.push(ProjectInfo { id, name: "p$id", dir: "/p$id" })
+    }
+}
+
+test "without room for the brand the left panel is a title with the list right below it" {
+    for (cols, rows, lines) in [(100u64, 8u64, 3u64), (100, 24, 18), (60, 24, 18), (170, 45, 39)] {
+        let u = plain_ui(cols, rows)
+        fill_list(mut u, lines)
+        let g = terminal.new_grid(cols, rows)
+        u.draw(mut g)
+        assert row_text(g, 0).trim() == "orchex"
+        assert row_text(g, 1).contains("conductor")
+        assert row_text(g, 2).trim() == "app"
+        assert row_text(g, 3).trim() == "web"
+    }
+}
+
+test "with room the brand sits between the title and the list" {
+    for (cols, rows, lines) in [(170u64, 45u64, 3u64), (170, 45, 38), (100, 24, 3), (100, 24, 17), (60, 24, 17)] {
+        let u = plain_ui(cols, rows)
+        fill_list(mut u, lines)
+        let g = terminal.new_grid(cols, rows)
+        u.draw(mut g)
+        assert row_text(g, 0).trim() == "projects"
+        assert row_text(g, 1).trim() == "" && row_text(g, 5).trim() == ""
+        for i in 0..BRAND.len() {
+            let drawn = ""
+            for x in 0..BRAND_W { drawn.push(terminal.cell_text(g, 2 + x, 2 + i)) }
+            assert drawn == BRAND[i]
+        }
+        assert row_text(g, 6).contains("conductor")
+        assert row_text(g, 7).trim() == "app"
+        assert row_text(g, 8).trim() == "web"
+    }
+}
+
+test "the title changes as the brand comes and goes" {
+    let u = plain_ui(100, 24)
+    for (lines, title) in [(17u64, "projects"), (18, "orchex")] {
+        fill_list(mut u, lines)
+        let g = terminal.new_grid(100, 24)
+        u.draw(mut g)
+        assert row_text(g, 0).trim() == title
+    }
+    let _ = u.state.projects.pop()?
+    let g = terminal.new_grid(100, 24)
+    u.draw(mut g)
+    assert row_text(g, 0).trim() == "projects"
+}
+
+test "a click in the left panel selects the row under it" {
+    // The list starts on row 1 without the brand and on row 6 with it.
+    for (rows, first) in [(8u64, 1u64), (24, 6)] {
+        let u = plain_ui(100, rows)
+        u.mouse(terminal.MOUSE_PRESS, 0, 4, first + 2, 0)
+        assert u.sel == 2
+        u.mouse(terminal.MOUSE_PRESS, 0, 4, first + 1, 0)
+        assert u.sel == 1
+    }
+}
+
+test "a click on the brand changes no selection" {
+    let u = plain_ui(100, 24)
+    u.sel = 1
+    for row in 1u64..6 { u.mouse(terminal.MOUSE_PRESS, 0, 4, row, 0) }
+    assert u.sel == 1 && u.open == 0
+}
+
+const ALT: u8 = terminal.MOD_ALT
+
+priv fn sh(id: u32, project: u32) -> SessionInfo { SessionInfo { id, project, name: "shell", kind: "shell", alive: true } }
+
+/// A window with an agent of `app` open, and the shells given.
+priv fn working_ui(cols: u64, rows: u64, shells: Vec<SessionInfo>) -> Ui {
+    let u = plain_ui(cols, rows)
+    u.state.sessions.push(SessionInfo { id: 10, project: 1, name: "fix login", kind: "agent", alive: true })
+    for s in shells {
+        u.state.sessions.push(s.clone())
+        let _ = u.new_view(s.id, 24, 80)
+    }
+    let _ = u.new_view(10, 24, 80)
+    u.open = 10
+    u.focus = .Main
+    u
+}
+
+priv fn press(mut u: Ui, code: u32, mods: u8) needs { std.sys.Fs } { u.key(code, mods, terminal.KEY_PRESS, 0) }
+
+priv fn prefix(mut u: Ui, code: u32) needs { std.sys.Fs } { press(mut u, 'b', terminal.MOD_CTRL); press(mut u, code, 0) }
+
+/// The frames the UI has sent since last asked: kind and session.
+priv fn frames(mut u: Ui) -> Vec<(u8, u32)> fails { BadFrame } {
+    let out: Vec<(u8, u32)> = []
+    loop { if take_frame(mut u.tx)? is .Some(f) { out.push((f.kind, f.sid)) } else { break } }
+    out
+}
+
+/// The daemon says these are the sessions now.
+priv fn now_has(mut u: Ui, keep: Vec<SessionInfo>) {
+    let all: Vec<SessionInfo> = []
+    for s in u.state.sessions { if s.kind != "shell" { all.push(s.clone()) } }
+    for s in keep { all.push(s.clone()) }
+    u.on_state(State { projects: u.state.projects.clone(), sessions: move all, open: u.open, version: PROTO_VERSION })
+}
+
+test "no terminal is on screen, or started, until one is asked for" {
+    let u = working_ui(200, 50, [])
+    u.fit_panes()
+    assert u.layout().term.w == 0
+    for (kind, _) in frames(mut u)? { assert kind != MSG_SPAWN }
+}
+
+test "each split key opens the terminal, turns it round while open, and closes it" {
+    provide { std.sys.MemFs } {
+        let u = working_ui(200, 50, [sh(20, 1)])
+        press(mut u, 'v', ALT)
+        assert u.split is .Beside && u.focus is .Term && u.focused_sid() == 20
+        press(mut u, 'h', ALT)
+        assert u.split is .Below && u.focus is .Term && u.focused_sid() == 20
+        press(mut u, 'h', ALT)
+        assert u.split is .Hidden && u.focus is .Main
+        // From another pane it still closes, and the focus stays put.
+        press(mut u, 'v', ALT)
+        prefix(mut u, terminal.KEY_LEFT)
+        assert u.focus is .Main && u.split is .Beside
+        press(mut u, 'v', ALT)
+        assert u.split is .Hidden && u.focus is .Main
+    }
+}
+
+test "a split key brings back a terminal the window has no room to show" {
+    provide { std.sys.MemFs } {
+        let u = working_ui(100, 24, [sh(20, 1)])
+        press(mut u, 'v', ALT)
+        prefix(mut u, terminal.KEY_LEFT)
+        assert u.layout().term.w == 0
+        press(mut u, 'v', ALT)
+        assert u.focus is .Term && u.layout().term.w > 0
+    }
+}
+
+test "hiding, turning and floating never close a session" {
+    provide { std.sys.MemFs } {
+        let u = working_ui(200, 50, [sh(20, 1), sh(21, 1)])
+        u.floats = [21]
+        let keys: Vec<u32> = ['v', 'h', 'h', 'i', 'v', 'i', 'i', 'v']
+        for c in keys { press(mut u, c, ALT); u.fit_panes() }
+        for (kind, _) in frames(mut u)? { assert kind != MSG_KILL && kind != MSG_SPAWN }
+    }
+}
+
+test "the floating terminal opens over the layout and goes back to the pane it came from" {
+    provide { std.sys.MemFs } {
+        for from in [Focus.Side, Focus.Main, Focus.Term] {
+            let u = working_ui(200, 50, [sh(20, 1), sh(21, 1)])
+            u.floats = [21]
+            u.split = .Beside
+            u.sel = 1
+            u.focus = from
+            let before = u.layout()
+            press(mut u, 'i', ALT)
+            assert u.focus is .Float && u.focused_sid() == 21
+            assert u.layout() == before
+            press(mut u, 'i', ALT)
+            assert u.focus == from && u.layout() == before
+            press(mut u, 'i', ALT)
+            prefix(mut u, terminal.KEY_LEFT)
+            assert u.focus == from
+        }
+    }
+}
+
+test "the split and the floating terminal are two shells, and keys reach the focused one" {
+    provide { std.sys.MemFs } {
+        let u = working_ui(200, 50, [sh(20, 1), sh(21, 1)])
+        u.floats = [21]
+        press(mut u, 'v', ALT)
+        press(mut u, 'i', ALT)
+        let _ = frames(mut u)?
+        press(mut u, 'a', 0)
+        assert frames(mut u)? == [(MSG_INPUT, 21)]
+        // The key of the split under it closes that one and leaves the float alone.
+        press(mut u, 'v', ALT)
+        assert u.split is .Hidden && u.focus is .Float
+        press(mut u, 'i', ALT)
+        assert u.focus is .Main
+        press(mut u, 'v', ALT)
+        let _ = frames(mut u)?
+        press(mut u, 'a', 0)
+        assert frames(mut u)? == [(MSG_INPUT, 20)]
+    }
+}
+
+test "a floating shell is asked for once and remembered as floating" {
+    provide { std.sys.MemFs } {
+        let u = working_ui(200, 50, [sh(20, 1)])
+        press(mut u, 'i', ALT)
+        u.fit_panes()
+        press(mut u, 'i', ALT)
+        press(mut u, 'i', ALT)
+        u.fit_panes()
+        let spawns: u64 = 0
+        for (kind, _) in frames(mut u)? { if kind == MSG_SPAWN { spawns += 1 } }
+        assert spawns == 1
+        now_has(mut u, [sh(20, 1), sh(21, 1)])
+        u.frame(Frame { kind: MSG_SPAWNED, sid: 21, data: std.bytes.Bytes.new() })
+        assert u.floats == [21] && u.focused_sid() == 21
+        assert u.shell(1, false) == 20
+        let r = float_box(200, 50).inside()
+        let i = u.view_at(21) ?? 0
+        assert u.views[i].term.cols() == r.w && u.views[i].term.rows() == r.h
+        assert parse_ids(ids_text([21, 7])) == [21, 7]
+        assert parse_ids("x\n\n5\n") == [5]
+    }
+}
+
+test "a shell that ends takes its pane with it, and the key starts a new one" {
+    provide { std.sys.MemFs } {
+        let u = working_ui(200, 50, [sh(20, 1), sh(21, 1)])
+        u.floats = [21]
+        press(mut u, 'h', ALT)
+        press(mut u, 'i', ALT)
+        // The split's shell ends under the open float.
+        now_has(mut u, [sh(21, 1)])
+        assert u.split is .Hidden && u.focus is .Float
+        now_has(mut u, [])
+        assert u.focus is .Main && u.floats.len() == 0 && !u.notice.is_empty()
+        let _ = frames(mut u)?
+        press(mut u, 'i', ALT)
+        u.fit_panes()
+        let spawned = false
+        for (kind, _) in frames(mut u)? { if kind == MSG_SPAWN { spawned = true } }
+        assert spawned
+    }
+}
+
+test "a shell that can't start is not retried until asked" {
+    provide { std.sys.MemFs } {
+        let u = working_ui(200, 50, [])
+        press(mut u, 'i', ALT)
+        u.fit_panes()
+        u.frame(Frame { kind: MSG_ERROR, sid: 0, data: std.bytes.Bytes.new() })
+        let _ = frames(mut u)?
+        u.fit_panes()
+        assert frames(mut u)?.len() == 0
+        press(mut u, terminal.KEY_ENTER, 0)
+        u.fit_panes()
+        assert frames(mut u)? == [(MSG_SPAWN, 0)]
+    }
+}
+
+test "closing asks about the focused terminal, not the agent beside it" {
+    provide { std.sys.MemFs } {
+        let u = working_ui(200, 50, [sh(20, 1), sh(21, 1)])
+        u.floats = [21]
+        press(mut u, 'v', ALT)
+        let _ = frames(mut u)?
+        prefix(mut u, 'x')
+        press(mut u, 'y', 0)
+        assert frames(mut u)? == [(MSG_KILL, 20)]
+        press(mut u, 'i', ALT)
+        prefix(mut u, 'x')
+        press(mut u, 'y', 0)
+        assert frames(mut u)? == [(MSG_KILL, 21)]
+    }
+}
+
+test "clicks and drags on the floating terminal go to it, and a click beside it puts it away" {
+    provide { std.sys.MemFs } {
+        let u = working_ui(200, 50, [sh(21, 1)])
+        u.floats = [21]
+        press(mut u, 'i', ALT)
+        u.fit_panes()
+        let i = u.view_at(21) ?? 0
+        u.views[i].term.feed_str("\x1b[?1002h\x1b[?1006h")
+        let _ = frames(mut u)?
+        let r = float_box(200, 50).inside()
+        u.mouse(terminal.MOUSE_PRESS, 0, r.x, r.y, 0)
+        u.mouse(terminal.MOUSE_DRAG, 0, 0, 0, 0)
+        u.mouse(terminal.MOUSE_RELEASE, 0, 0, 0, 0)
+        for (kind, sid) in frames(mut u)? { assert kind == MSG_INPUT && sid == 21 }
+        // The border and the wheel elsewhere do nothing.
+        u.mouse(terminal.MOUSE_PRESS, 0, r.x - 1, r.y, 0)
+        u.mouse(terminal.MOUSE_SCROLL_DOWN, 0, 4, 3, 0)
+        assert u.focus is .Float && u.sel == 0
+        // The second row of the list, below the brand.
+        u.mouse(terminal.MOUSE_PRESS, 0, 4, 7, 0)
+        assert u.focus is .Side && u.sel == 1
+    }
+}
+
+test "resizing with the floating terminal open resizes its shell, down to a tiny window" {
+    provide { std.sys.MemFs } {
+        let u = working_ui(200, 50, [sh(21, 1)])
+        u.floats = [21]
+        press(mut u, 'i', ALT)
+        for (cols, rows) in [(120u64, 30u64), (60, 12), (10, 4), (3, 2), (1, 1), (200, 50)] {
+            u.cols = cols
+            u.rows = rows
+            u.fit_panes()
+            let g = terminal.new_grid(cols, rows)
+            u.draw(mut g)
+            assert u.focus is .Float
+            let r = float_body(cols, rows, cols < NARROW)
+            let i = u.view_at(21) ?? 0
+            if r.w >= 2 && r.h >= 2 { assert u.views[i].term.cols() == r.w && u.views[i].term.rows() == r.h }
+        }
+    }
+}
+
+test "after ctrl+b the terminal keys go to the program" {
+    provide { std.sys.MemFs } {
+        let u = working_ui(200, 50, [sh(20, 1)])
+        press(mut u, 'v', ALT)
+        let _ = frames(mut u)?
+        press(mut u, 'b', terminal.MOD_CTRL)
+        press(mut u, 'v', ALT)
+        assert u.split is .Beside
+        assert frames(mut u)? == [(MSG_INPUT, 20)]
+        // Holding the key, or letting go, changes nothing.
+        u.key('v', ALT, terminal.KEY_REPEAT, 0)
+        u.key('v', ALT, terminal.KEY_RELEASE, 0)
+        assert u.split is .Beside && frames(mut u)?.len() == 0
+    }
+}
+
+test "the terminal keys are on screen and in the help" {
+    provide { std.sys.MemFs } {
+        let u = working_ui(200, 50, [])
+        let g = terminal.new_grid(200, 50)
+        u.draw(mut g)
+        let line = ""
+        for x in 0u64..200 { line.push(terminal.cell_text(g, x, 49)) }
+        for k in ["alt+i", "alt+v", "alt+h"] {
+            assert line.contains(k)
+            let listed = false
+            for h in HELP { if h.0.contains(k) { listed = true } }
+            assert listed
+        }
+        prefix(mut u, terminal.KEY_RIGHT)
+        assert u.focus is .Main && u.notice.contains("alt+v")
+    }
+}
+
+/// Presses on the terminal's edge, moves to a cell and lets go there.
+priv fn drag_edge(mut u: Ui, col: u64, row: u64) needs { std.sys.Fs } {
+    let e = u.layout().edge()
+    let (x, y) = if e.w == 1 { (e.x, 10u64) } else { (e.x + 5, e.y) }
+    u.mouse(terminal.MOUSE_PRESS, 0, x, y, 0)
+    assert u.dragging
+    u.mouse(terminal.MOUSE_DRAG, 0, col, row, 0)
+    u.keep_sizes()
+    u.mouse(terminal.MOUSE_RELEASE, 0, col, row, 0)
+    assert !u.dragging
+    u.keep_sizes()
+}
+
+priv fn saved(u: Ui) -> str needs { std.sys.Fs } { read_or_empty(sizes_path(u.home)) }
+
+test "dragging the edge resizes both panes and their sessions, and sends the programs nothing else" {
+    provide { std.sys.MemFs } {
+        let u = working_ui(200, 50, [sh(20, 1)])
+        press(mut u, 'v', ALT)
+        u.fit_panes()
+        // Programs that want the mouse must not get the drag as it crosses them.
+        for i in 0..u.views.len() { u.views[i].term.feed_str("\x1b[?1002h\x1b[?1006h") }
+        let _ = frames(mut u)?
+        drag_edge(mut u, 119, 30)
+        let l = u.layout()
+        assert l.term == Rect { x: 120, y: 1, w: 80, h: 48 } && l.main.w == 86 && l.side.w == 32
+        assert u.focus is .Term && u.split is .Beside
+        u.fit_panes()
+        assert u.views[u.view_at(20) ?? 9].term.cols() == 80 && u.views[u.view_at(10) ?? 9].term.cols() == 86
+        for (kind, _) in frames(mut u)? { assert kind == MSG_RESIZE }
+        press(mut u, 'h', ALT)
+        drag_edge(mut u, 60, 20)
+        assert u.layout().term.y == 21 && u.layout().term.h == 28 && u.layout().main.h == 19
+    }
+}
+
+test "only a left press on the edge takes hold of it, and a missed release lets go" {
+    provide { std.sys.MemFs } {
+        let u = working_ui(200, 50, [sh(20, 1)])
+        press(mut u, 'v', ALT)
+        let e = u.layout().edge()
+        u.mouse(terminal.MOUSE_PRESS, 2, e.x, 10, 0)
+        u.mouse(terminal.MOUSE_DRAG, 0, e.x, 10, 0)
+        u.mouse(terminal.MOUSE_SCROLL_UP, 0, e.x, 10, 0)
+        assert !u.dragging
+        // Pressing and letting go without moving chooses nothing.
+        u.mouse(terminal.MOUSE_PRESS, 0, e.x, 10, 0)
+        u.mouse(terminal.MOUSE_RELEASE, 0, e.x, 10, 0)
+        assert u.sizes.len() == 0
+        u.mouse(terminal.MOUSE_PRESS, 0, e.x, 10, 0)
+        u.mouse(terminal.MOUSE_PRESS, 0, 40, 10, 0)
+        assert !u.dragging && u.focus is .Main
+        // Hiding the terminal lets go too.
+        u.mouse(terminal.MOUSE_PRESS, 0, e.x, 10, 0)
+        press(mut u, 'v', ALT)
+        assert !u.dragging
+    }
+}
+
+test "the resize keys move the edge the way they point, reset it, and undo" {
+    provide { std.sys.MemFs } {
+        let u = working_ui(200, 50, [sh(20, 1)])
+        press(mut u, 'v', ALT)
+        let _ = frames(mut u)?
+        prefix(mut u, 'r')
+        assert u.mode is .Resize
+        press(mut u, terminal.KEY_LEFT, 0)
+        press(mut u, 'h', 0)
+        press(mut u, terminal.KEY_LEFT, 0)
+        press(mut u, terminal.KEY_RIGHT, 0)
+        press(mut u, terminal.KEY_UP, 0)
+        assert u.split_size() == Size { w: 44, h: 0 } && u.layout().term.w == 44
+        press(mut u, terminal.KEY_ENTER, 0)
+        assert u.mode is .Normal
+        prefix(mut u, 'r')
+        press(mut u, terminal.KEY_RIGHT, 0)
+        press(mut u, terminal.KEY_ESCAPE, 0)
+        assert u.layout().term.w == 44
+        prefix(mut u, 'r')
+        press(mut u, '=', 0)
+        press(mut u, terminal.KEY_ENTER, 0)
+        assert u.layout().term.w == 40
+        press(mut u, 'h', ALT)
+        prefix(mut u, 'r')
+        press(mut u, terminal.KEY_UP, 0)
+        press(mut u, 'k', 0)
+        press(mut u, terminal.KEY_DOWN, 0)
+        press(mut u, terminal.KEY_LEFT, 0)
+        assert u.layout().term.h == 16
+        // None of it reached the program.
+        assert frames(mut u)?.len() == 0
+    }
+}
+
+test "neither the keys nor the mouse take a pane below its minimum" {
+    provide { std.sys.MemFs } {
+        let u = working_ui(200, 50, [sh(20, 1)])
+        let turns: Vec<(u32, u32, u32)> = [('v', terminal.KEY_RIGHT, terminal.KEY_LEFT), ('h', terminal.KEY_DOWN, terminal.KEY_UP)]
+        for (key, less, more) in turns {
+            press(mut u, key, ALT)
+            prefix(mut u, 'r')
+            for _ in 0..200u64 { press(mut u, less, 0) }
+            let l = u.layout()
+            assert if key == 'v' { l.term.w == TERM_MIN.w } else { l.term.h == TERM_MIN.h }
+            // One press the other way moves it at once: nothing was counted past the end.
+            press(mut u, more, 0)
+            assert if key == 'v' { u.layout().term.w == TERM_MIN.w + 2 } else { u.layout().term.h == TERM_MIN.h + 1 }
+            for _ in 0..200u64 { press(mut u, more, 0) }
+            let m = u.layout()
+            assert if key == 'v' { m.main.w == MAIN_MIN.w } else { m.main.h == MAIN_MIN.h }
+            press(mut u, terminal.KEY_ENTER, 0)
+            drag_edge(mut u, 199, 49)
+            assert if key == 'v' { u.layout().term.w == TERM_MIN.w } else { u.layout().term.h == TERM_MIN.h }
+            drag_edge(mut u, 0, 0)
+            assert u.layout() == m
+        }
+    }
+}
+
+test "each project keeps its own size, through hiding, turning and a rerun" {
+    provide { std.sys.MemFs } {
+        let u = working_ui(200, 50, [sh(20, 1), sh(30, 2)])
+        u.state.sessions.push(SessionInfo { id: 11, project: 2, name: "styles", kind: "agent", alive: true })
+        press(mut u, 'v', ALT)
+        drag_edge(mut u, 119, 10)
+        press(mut u, 'h', ALT)
+        drag_edge(mut u, 60, 20)
+        press(mut u, 'v', ALT)
+        assert u.layout().term.w == 80
+        press(mut u, 'v', ALT)
+        press(mut u, 'v', ALT)
+        assert u.layout().term.w == 80
+        u.open = 11
+        assert u.layout().term.w == 40
+        drag_edge(mut u, 139, 10)
+        assert u.layout().term.w == 60
+        u.open = 10
+        assert u.layout().term.w == 80
+        assert saved(u) == "80 28 /app\n60 0 /web\n"
+        // What `run_ui` does on the next start.
+        let v = working_ui(200, 50, [sh(20, 1)])
+        v.sizes = parse_sizes(saved(v))
+        press(mut v, 'v', ALT)
+        assert v.layout().term.w == 80
+        press(mut v, 'h', ALT)
+        assert v.layout().term.h == 28
+    }
+}
+
+test "a size is saved once the resizing ends, beside what another window saved" {
+    provide { std.sys.MemFs } {
+        let u = working_ui(200, 50, [sh(20, 1)])
+        press(mut u, 'v', ALT)
+        prefix(mut u, 'r')
+        press(mut u, terminal.KEY_LEFT, 0)
+        u.keep_sizes()
+        assert saved(u) == ""
+        assert save_text(sizes_path(u.home), "70 9 /web\n")
+        press(mut u, terminal.KEY_ENTER, 0)
+        u.keep_sizes()
+        assert saved(u) == "70 9 /web\n42 0 /app\n"
+        prefix(mut u, 'r')
+        press(mut u, '=', 0)
+        press(mut u, terminal.KEY_ENTER, 0)
+        u.keep_sizes()
+        assert saved(u) == "70 9 /web\n"
+    }
+}
+
+test "a window too small for the split says so, and gives the chosen size back when it grows" {
+    provide { std.sys.MemFs } {
+        let u = working_ui(200, 50, [sh(20, 1)])
+        prefix(mut u, 'r')
+        assert u.mode is .Normal && u.notice.contains("alt+v")
+        press(mut u, 'v', ALT)
+        drag_edge(mut u, 99, 10)
+        assert u.layout().term.w == 100
+        // Room for both, but not for this size.
+        u.cols = 140
+        assert u.layout().main.w == MAIN_MIN.w && u.layout().term.w == 66
+        u.cols = 100
+        assert u.layout().main.w == 0 && u.layout().edge().w == 0
+        prefix(mut u, 'r')
+        assert u.mode is .Normal && u.notice.contains("too small")
+        u.cols = 200
+        assert u.layout().term.w == 100
+        press(mut u, 'i', ALT)
+        prefix(mut u, 'r')
+        assert u.mode is .Normal && u.notice.contains("floating")
+    }
+}
+
+test "resizing stops when the terminal ends" {
+    provide { std.sys.MemFs } {
+        let u = working_ui(200, 50, [sh(20, 1)])
+        press(mut u, 'v', ALT)
+        prefix(mut u, 'r')
+        now_has(mut u, [])
+        assert u.mode is .Normal && u.split is .Hidden
+    }
+}
+
+priv fn bar(u: Ui) -> str {
+    let g = terminal.new_grid(200, 50)
+    u.draw(mut g)
+    let line = ""
+    for x in 0u64..200 { line.push(terminal.cell_text(g, x, 49)) }
+    line
+}
+
+test "the resize key is on screen while there is something to resize, and in the help" {
+    provide { std.sys.MemFs } {
+        let u = working_ui(200, 50, [sh(20, 1)])
+        assert !bar(u).contains("resize")
+        press(mut u, 'v', ALT)
+        assert bar(u).contains("ctrl+b r resize")
+        press(mut u, 'b', terminal.MOD_CTRL)
+        assert bar(u).contains("r resize")
+        press(mut u, 'r', 0)
+        assert bar(u).contains("←→ move the edge")
+        let listed = false
+        for h in HELP { if h.0 == "r" && h.1.contains("resize") { listed = true } }
+        assert listed
+        // The whole list still fits a window of 24 rows.
+        u.mode = .Help
+        let g = terminal.new_grid(100, 24)
+        u.cols = 100
+        u.rows = 24
+        u.draw(mut g)
+        let all = ""
+        for y in 0u64..24 { for x in 0u64..100 { all.push(terminal.cell_text(g, x, y)) } }
+        assert all.contains("go to the program")
+    }
+}

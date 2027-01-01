@@ -1,0 +1,25 @@
+namespace orchex
+
+test "the phone that failed is told why" {
+    assert size_verdict(77, 44, false).starts_with("desktop layout, :: is plain text")
+    for (cols, rows, remote) in [(77u64, 44u64, true), (99, 44, true), (69, 44, false)] { assert size_verdict(cols, rows, remote) == "phone layout, :: opens commands" }
+    for (cols, rows, remote) in [(171u64, 20u64, true), (100, 44, true), (171, 16, false)] { assert size_verdict(cols, rows, remote) == "desktop layout, :: opens commands" }
+}
+
+test "a cursor reply is found among other input" {
+    assert cursor_reply("\x1b[44;77R") == .Some((44, 77)) && cursor_reply("ab\x1b[1;2R::\x1b[44;77R") == .Some((44, 77))
+    assert cursor_reply("\x1b[44;7") is .None && cursor_reply("R;") is .None && cursor_reply("\x1b[A") is .None
+}
+
+test "characters that only look like colons are told apart" {
+    assert code_points("::") == "U+003A U+003A" && code_points("：\u{a0}") == "U+FF1A U+00A0" && code_points("") == "nothing"
+    assert colons_verdict("::") == "two plain colons, as Orchex expects" && colons_verdict("::list") == colons_verdict("::")
+    for s in ["：：", ": :", "∷"] { assert colons_verdict(s).starts_with("not two plain") }
+    for s in [":", ";;", "a::"] { assert colons_verdict(s).starts_with("NOT") }
+}
+
+test "how a swipe arrives is told apart, and typing is not one" {
+    assert (swipe_in(b"\x1b[<64;20;10M") ?? "").contains("64, up") && (swipe_in(b"ab\x1b[<65;20;10M") ?? "").contains("65, down")
+    assert (swipe_in(b"\x1b[A\x1b[A\x1b[A\x1b[A") ?? "").starts_with("up arrow") && (swipe_in(b"\x1bOB\x1bOB\x1bOB\x1bOB") ?? "").starts_with("down arrow")
+    for typed in ["\x1b[A\x1b[A", "\x1b[A\x1b[B\x1b[A\x1b[B\x1b[A", "hello", "\x1b[<0;20;10M", "\x1b", ""] { assert swipe_in(std.bytes.Bytes.from_vec(std.bytes.of_str(typed)).view_of()) is .None }
+}

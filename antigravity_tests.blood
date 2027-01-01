@@ -1,0 +1,59 @@
+namespace orchex
+
+// Recordings of the real program, from AWS Labs' cli-agent-orchestrator (see THIRD_PARTY.md), drawn
+// by the terminal Orchex draws every session with. agy redraws in place, so reading the bytes
+// instead of the screen would see it working for ever.
+
+priv fn agy() -> Harness {
+    for h in read_harnesses("").list { if h.name == "antigravity" { return h.clone() } }
+    Harness {}
+}
+
+priv fn recording(name: str) -> Vec<u8> needs { std.sys.Fs } { std.sys.Fs.read("testdata/agy_$name.txt") ?? [] }
+
+/// The screen after `bytes`, in a window of that size.
+priv fn played(bytes: Vec<u8>, rows: u64, cols: u64) -> str {
+    let t = vt.Terminal.new(rows, cols)
+    t.feed(bytes)
+    t.format_plain(60)
+}
+
+test "the recordings are there" {
+    provide { std.sys.SystemFs } { assert recording("completed").len() > 500 && recording("turn_end_stale_esc_to_cancel").len() > 90000 }
+}
+
+test "a turn that ended reads as done, though its bytes still say esc to cancel" {
+    provide { std.sys.SystemFs } {
+        let bytes = recording("turn_end_stale_esc_to_cancel")
+        let end = played(bytes, 34, 140)
+        assert agy().seen(end) is .Quiet
+        // And up to where agy says it is ready, it was still working.
+        let cut = bytes.to_str()?.find("\x1b]9;Antigravity CLI is ready for input") ?? 0
+        assert cut > 0
+        assert agy().seen(played(bytes[0..cut].to_vec(), 34, 140)) is .Busy
+    }
+}
+
+test "a message queued while it works is not the end" {
+    provide { std.sys.SystemFs } { assert agy().seen(played(recording("queued_message_working"), 34, 140)) is .Busy }
+}
+
+test "a start ends ready, with what came before it gone" {
+    provide { std.sys.SystemFs } {
+        assert agy().seen(played(recording("init_stale_processing"), 50, 220)) is .Quiet
+        assert agy().seen(played(recording("init_stale_trust_picker"), 50, 220)) is .Quiet
+    }
+}
+
+test "it asks whether to trust a folder, and another dialog is not taken for done" {
+    provide { std.sys.SystemFs } { assert agy().seen(recording("workspace_trust_dialog").to_str()?) is .Asking }
+    assert agy().seen("Choose a colour scheme\n> Dark\n  Light\n") is .Unclear
+}
+
+test "its answer is what it said, without the task or its frame" {
+    provide { std.sys.SystemFs } {
+        assert agy().answer(recording("completed").to_str()?).trim() == "PONG"
+        let r = agy().answer(recording("review_completed").to_str()?)
+        assert r.contains("Verdict: CHANGES_REQUESTED") && !r.contains("? for shortcuts")
+    }
+}

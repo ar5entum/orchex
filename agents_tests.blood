@@ -1,0 +1,64 @@
+namespace orchex
+
+priv fn builtin() -> Vec<Harness> { read_harnesses("").list }
+
+test "agents: built in, overridden, added, and a default" {
+    let a = parse_agents("", builtin(), "")
+    assert a.command("") == .Some("claude")
+    assert a.command("claude-opus") == .Some("claude --model 'opus'")
+    assert a.command("nope") == .None
+    let b = parse_agents("# mine\nagent = fast\nagent.fast = codex -m x=y\nagent.claude = claude --verbose\n", builtin(), "")
+    assert b.command("") == .Some("codex -m x=y")
+    assert b.command("claude") == .Some("claude --verbose")
+    assert parse_agents("agent = gone\n", builtin(), "").default == "claude"
+}
+
+test "saving a setting keeps the rest of the config" {
+    let text = "# note\nagent.fast = codex\ntheme = nord\n"
+    assert set_config(text, [("theme", "blood"), ("agent", "fast")]) == "# note\nagent.fast = codex\ntheme = blood\nagent = fast\n"
+}
+
+test "a new session never reuses a name in use" {
+    assert free_name("claude", ["claude 2"]) == "claude 1"
+    assert free_name("claude", ["claude 1", "claude 2"]) == "claude 3"
+}
+
+test "the agents there always were are first and run what they ran" {
+    let a = parse_agents("", builtin(), "")
+    let want: [(str, str); 6] = [("claude", "claude"), ("pi", "pi"), ("claude-opus", "claude --model 'opus'"), ("claude-sonnet", "claude --model 'sonnet'"),
+        ("claude-haiku", "claude --model 'haiku'"), ("codex", "codex")]
+    for i in 0..want.len() { assert a.list[i].name == want[i].0 && a.command(want[i].0) == .Some(want[i].1.clone()) }
+    assert a.default == "claude" && !a.own
+}
+
+test "an agent can be a harness with a model and an effort" {
+    let a = parse_agents("agent.reviewer = claude --permission-mode plan\nagent.fast = codex:small:low\nagent.codex = codex:big\nagent.odd = /opt/a:b/tool\n", builtin(), "")
+    assert a.find("claude:opus") == .Ok("claude --model 'opus'")
+    assert a.find("pi:openai/gpt:high") == .Ok("pi --model 'openai/gpt' --thinking 'high'")
+    assert a.find("pi:qwen:7b:") == .Ok("pi --model 'qwen:7b'")
+    assert a.find("claude::max") == .Ok("claude --effort 'max'")
+    assert a.find("reviewer:opus") == .Ok("claude --permission-mode plan --model 'opus'")
+    assert a.find("fast") == .Ok("codex --model 'small' --config model_reasoning_effort='low'")
+    assert a.find("codex") == .Ok("codex --model 'big'")
+    assert a.find("odd") == .Ok("/opt/a:b/tool")
+    assert a.harness("fast").name == "codex" && a.harness("reviewer:opus").name == "claude"
+    assert a.find("claude-opus:sonnet:low") == .Ok("claude --model 'sonnet' --effort 'low'")
+    assert a.find("fast:big") == .Ok("codex --model 'big' --config model_reasoning_effort='low'")
+    assert a.find("antigravity:Gemini 3.1 Pro (High)") == .Ok("agy --model 'Gemini 3.1 Pro (High)'")
+    assert tuned_agent("codex:small:low", "", "high") == "codex:small:high" && tuned_agent("codex", "", "") == "codex"
+    assert a.find(tuned_agent("pi", "qwen:7b", "")) == .Ok("pi --model 'qwen:7b'")
+    assert a.find("opencode:big/m:low") == .Ok("env OPENCODE_CONFIG_CONTENT='{\"model\":\"'big/m#low'\"}' opencode")
+    assert a.find("opencode:big/m") == .Ok("env OPENCODE_CONFIG_CONTENT='{\"model\":\"'big/m'\"}' opencode")
+    // Not a way into the shell, and not silently ignored.
+    for bad in ["claude:x'; rm -rf y", "claude:$(id)", "claude:-p", "opencode::high", "opencode:big:x y'", "gemini::high", "nope:x", "nope"] { assert a.find(bad) is .Err(_) }
+}
+
+test "a project can have a default of its own" {
+    let text = "agent = pi\nproject.app.agent = codex\nproject./b/app.agent = gemini:pro\nproject.web.agent = gone\nproject.api.agent = default\n"
+    assert parse_agents(text, builtin(), "").default == "pi" && parse_agents(text, builtin(), "/a/other").default == "pi"
+    assert parse_agents(text, builtin(), "/a/app").default == "codex" && parse_agents(text, builtin(), "/b/app").default == "gemini:pro"
+    assert parse_agents(text, builtin(), "/a/web").default == "pi" && parse_agents(text, builtin(), "/a/api").default == "pi"
+    assert parse_agents(text, builtin(), "/a/app").own && !parse_agents(text, builtin(), "/a/api").own
+    assert project_key("/a/app", ["/a/app", "/b/web"]) == "project.app.agent"
+    assert project_key("/a/app", ["/a/app", "/b/app"]) == "project./a/app.agent"
+}

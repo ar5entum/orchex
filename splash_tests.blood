@@ -1,0 +1,75 @@
+namespace orchex
+
+priv fn first_start() -> Scene { Scene { fresh: true, tty: true, term: "xterm-256color", cols: 100, rows: 30 } }
+
+test "the splash is for a first start in a real terminal" {
+    assert shows_splash(first_start())
+    let s = first_start()
+    s.fresh = false
+    assert !shows_splash(s)
+    s = first_start()
+    s.tty = false
+    assert !shows_splash(s)
+    for term in ["", "dumb"] { s = first_start(); s.term = term.clone(); assert !shows_splash(s) }
+}
+
+test "either switch turns the splash off, and neither turns it on" {
+    for off in ["off", "OFF", "0", "no", " false ", "never"] {
+        let s = first_start()
+        s.env = off.clone()
+        assert !shows_splash(s)
+        s = first_start()
+        s.setting = off.clone()
+        s.env = "on"
+        assert !shows_splash(s)
+    }
+    let s = first_start()
+    s.env = "on"
+    s.fresh = false
+    assert !shows_splash(s)
+    assert splash_setting("theme = nord\nsplash = off\n") == "off"
+    assert splash_setting("# splash = off\n") == ""
+}
+
+test "a window without room gets no splash" {
+    for (cols, rows, want) in [(40u64, 20u64, true), (23, 7, true), (22, 30, false), (100, 6, false)] {
+        let s = first_start()
+        s.cols = cols
+        s.rows = rows
+        assert shows_splash(s) == want
+    }
+}
+
+test "the splash takes under a second" { assert SPLASH_NS < 1_000_000_000 }
+
+priv fn stroke(code: u32, kind: u8) -> terminal.Event { .Key { code, mods: 0, kind } }
+
+test "any key ends the splash, and what was typed is not lost" {
+    assert splash_event(stroke(' ', terminal.KEY_PRESS)) is .End
+    assert splash_event(stroke(terminal.KEY_ENTER, terminal.KEY_PRESS)) is .End
+    assert splash_event(stroke(terminal.KEY_ESCAPE, terminal.KEY_PRESS)) is .End
+    assert splash_event(stroke('f', terminal.KEY_PRESS)) is .EndAndPass
+    // The enter that started orchex is let go after it is up.
+    assert splash_event(stroke(terminal.KEY_ENTER, terminal.KEY_RELEASE)) is .Stay
+}
+
+priv fn ink_in(y: u64) -> u64 {
+    let n: u64 = 0
+    for c in noise_row(y, 100, 40, 7).chars() { if c != ' ' { n += 1 } }
+    n
+}
+
+test "the splash is the wordmark, whole, over noise that thickens downwards" {
+    for (cols, rows) in [(23u64, 7u64), (40, 20), (77, 44), (200, 60)] {
+        let g = terminal.new_grid(cols, rows)
+        draw_splash(mut g, cols, rows, 7, blood_dark())
+        for i in 0..BRAND.len() {
+            let drawn = ""
+            for x in 0..BRAND_W { drawn.push(terminal.cell_text(g, (cols - BRAND_W) / 2 + x, (rows - BRAND.len()) / 2 + i)) }
+            assert drawn == BRAND[i]
+        }
+    }
+    assert ink_in(1) < ink_in(20) && ink_in(20) < ink_in(39)
+    assert noise_row(5, 80, 40, 1) == noise_row(5, 80, 40, 1) && noise_row(30, 80, 40, 1) != noise_row(30, 80, 40, 2)
+    assert blend(0x000000, 0xffffff, 0) == 0 && blend(0x102030, 0xffffff, 256) == 0xffffff
+}

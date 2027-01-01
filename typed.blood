@@ -1,0 +1,353 @@
+/// What lets a phone run Orchex: every action as a typed word, text wrapped to the window, and pages
+/// to read and copy from. Nothing here touches the terminal.
+namespace orchex
+
+/// Under this many columns the project list, the session and the terminal take turns. Over ssh the
+/// limit is higher: a phone can be 77 columns wide, and beside the list a session gets 33 fewer.
+pub const NARROW: u64 = 70
+pub const NARROW_SSH: u64 = 100
+/// A narrow window shows the session and the terminal below it together only from this many rows.
+pub const NARROW_SPLIT_ROWS: u64 = 24
+/// Under this many rows a window counts as small however wide it is: a phone on its side.
+priv const SHORT: u64 = 18
+
+pub fn narrow_under(remote: bool) -> u64 { if remote { NARROW_SSH } else { NARROW } }
+
+/// Whether `::` opens the command line from inside a program: over ssh at any size, as a phone on its
+/// side is as wide as a desktop, and on this computer only in a small window.
+pub fn is_small(cols: u64, rows: u64, remote: bool) -> bool { remote || cols < NARROW || rows < SHORT }
+
+/// Whether this window came in over ssh. Inside tmux or screen the answer is about where that was
+/// started, not about who is looking.
+pub fn over_ssh() -> bool needs { std.sys.Env } {
+    for name in ["SSH_TTY", "SSH_CLIENT", "SSH_CONNECTION"] { if !(std.sys.Env.var(name) ?? "").is_empty() { return true } }
+    false
+}
+
+/// How many colons a character stands for. Phone keyboards send others that look the same.
+pub fn colons_in(code: u32) -> u64 {
+    if code == ':' || code == 0xff1a || code == 0x2236 || code == 0xfe55 || code == 0xa789 { 1 } else if code == 0x2237 { 2 } else { 0 }
+}
+
+/// A space of any kind: keyboards add one after punctuation, sometimes one that does not break.
+pub fn is_gap(code: u32) -> bool { code == ' ' || code == 0xa0 || code == 0x2009 || code == 0x202f || code == 0x3000 }
+
+priv fn is_unseen(code: u32) -> bool { code == 0x200b || code == 0x2060 || code == 0xfeff }
+
+/// `s` with plain spaces only, and nothing that can't be seen.
+pub fn plain_spaces(s: str) -> str {
+    let out = ""
+    for c in s.chars() { if is_gap(c) { out.push(" ") } else if !is_unseen(c) { out.push(std.text.from_scalar(c)) } }
+    out
+}
+
+/// What follows the two colons `s` starts with, however the keyboard wrote them.
+pub fn after_colons(s: str) -> Option<str> {
+    let n: u64 = 0
+    let gap = false
+    let rest = ""
+    for c in s.chars() {
+        if n >= 2 { rest.push(std.text.from_scalar(c)); continue }
+        if colons_in(c) > 0 { n += colons_in(c); continue }
+        if !is_gap(c) || n == 1 && gap { return .None }
+        if n == 1 { gap = true }
+    }
+    if n < 2 { .None } else { .Some(plain_spaces(rest).trim()) }
+}
+
+/// The line a pasted text opens the command line with: some keyboards paste what they complete. Only
+/// colons alone, or before a whole command, so that pasted code stays code.
+pub fn pasted_command(text: str) -> Option<str> {
+    let .Some(rest) = after_colons(text) else { return .None }
+    if rest.is_empty() { return .Some("") }
+    if rest.contains("\n") { return .None }
+    let (word, _) = split_word(rest.lower())
+    for c in COMMANDS { if c.0 == word { return .Some(rest) } }
+    .None
+}
+
+/// Every typed command. The start of a word is enough, and the first match wins, so the order is
+/// how often each is wanted.
+pub const COMMANDS: [(str, str); 49] = [
+    ("list", "projects and sessions"),
+    ("chat", "the main chat"),
+    ("back", "from the terminal or list to the session"),
+    ("next", "the next session"),
+    ("prev", "the previous session"),
+    ("open", "open NAME: a session by name"),
+    ("send", "send TEXT to the open session"),
+    ("read", "this pane as plain text, to read or select"),
+    ("copy", "the last message; copy 20, report or all"),
+    ("esc", "press Esc in the program"),
+    ("up", "press ↑; up 3 for three"),
+    ("down", "press ↓; down enter for both"),
+    ("left", "press ←"),
+    ("right", "press →"),
+    ("enter", "press Enter"),
+    ("tab", "press Tab; also shift+tab"),
+    ("ctrl+c", "press ctrl+c; any ctrl+ or alt+ key works"),
+    ("pgup", "scroll back"),
+    ("pgdn", "scroll forward"),
+    ("scroll", "scroll -10: back ten lines; scroll 10: forward"),
+    ("top", "scroll to the start"),
+    ("bottom", "scroll to the end, and follow it again"),
+    ("new", "new session with your default agent"),
+    ("agent", "choose the agent for a new session"),
+    ("default", "default NAME: the agent for this project"),
+    ("close", "close this session or terminal"),
+    ("focus", "focus on one project, or go back to Auto"),
+    ("add", "add a project to the list"),
+    ("term", "the terminal"),
+    ("float", "the floating terminal; again to hide"),
+    ("beside", "terminal on the right; again to hide"),
+    ("below", "terminal below; again to hide"),
+    ("hide", "put the terminal away; it keeps running"),
+    ("resize", "resize the terminal"),
+    ("swarm", "every swarm; swarm s1 for one"),
+    ("cancel", "cancel s1: stop a swarm"),
+    ("trees", "each session's worktree and branch"),
+    ("merge", "merge NAME: test its work and merge it"),
+    ("resolve", "resolve NAME: its session fixes conflicts"),
+    ("discard", "discard NAME: throw a session's work away"),
+    ("prune", "remove worktrees merged and closed"),
+    ("isolate", "isolate off: sessions here share the folder"),
+    ("setup", "setup CMD: what each new worktree runs first"),
+    ("size", "this window's size, and the layout it gets"),
+    ("theme", "pick a theme"),
+    ("light", "switch between light and dark"),
+    ("key", "key x: press one key"),
+    ("help", "this list"),
+    ("leave", "leave; every session keeps running"),
+]
+
+/// The commands that `typed` could be the start of. After a space only the one being given words.
+pub fn match_commands(typed: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let (word, _) = split_word(typed.lower())
+    let whole = typed.contains(" ")
+    for c in COMMANDS { if c.0 == word { out.push(c.clone()) } }
+    if !whole || out.len() == 0 { for c in COMMANDS { if c.0 != word && c.0.starts_with(word) { out.push(c.clone()) } } }
+    if whole && out.len() > 1 { [out[0].clone()] } else { out }
+}
+
+/// How many lines `scroll ARG` moves, back when negative: ten back if it does not say. Keyboards turn
+/// a hyphen into a dash, and a dash is one here.
+pub fn scroll_lines(arg: str) -> Option<i64> {
+    let s = arg.trim()
+    if s.is_empty() { return .Some(-10) }
+    let back = false
+    for dash in ["-", "–", "—", "−", "‑"] { if s.starts_with(dash) { back = true; s = s[dash.len()..s.len()].clone().trim(); break } }
+    if !back && s.starts_with("+") { s = s[1..s.len()].clone().trim() }
+    let n = std.text.parse_u64(s) ?? 0
+    if n == 0 && s != "0" { return .None }
+    let lines = std.num.min(n, 10_000).to_i64()
+    .Some(if back { 0 - lines } else { lines })
+}
+
+/// The first word of `s`, and the rest.
+pub fn split_word(s: str) -> (str, str) {
+    let t = s.trim()
+    let at = t.find(" ") ?? t.len()
+    (t[0..at].clone(), t[at..t.len()].clone().trim())
+}
+
+/// A key by name, with `ctrl+`, `alt+` and `shift+` before it. `any` also takes a single character.
+pub fn key_named(name: str, any: bool) -> Option<(u32, u8)> {
+    let mods: u8 = 0
+    let rest = name.clone()
+    loop {
+        let low = rest.lower()
+        if low.starts_with("ctrl+") { mods = mods | terminal.MOD_CTRL; rest = rest[5..rest.len()].clone() }
+        else if low.starts_with("alt+") { mods = mods | terminal.MOD_ALT; rest = rest[4..rest.len()].clone() }
+        else if low.starts_with("shift+") { mods = mods | terminal.MOD_SHIFT; rest = rest[6..rest.len()].clone() }
+        else { break }
+    }
+    let low = rest.lower()
+    let names: [(str, u32); 15] = [
+        ("esc", terminal.KEY_ESCAPE), ("enter", terminal.KEY_ENTER), ("tab", terminal.KEY_TAB), ("backspace", terminal.KEY_BACKSPACE),
+        ("delete", terminal.KEY_DELETE), ("up", terminal.KEY_UP), ("down", terminal.KEY_DOWN), ("left", terminal.KEY_LEFT),
+        ("right", terminal.KEY_RIGHT), ("home", terminal.KEY_HOME), ("end", terminal.KEY_END), ("pageup", terminal.KEY_PAGE_UP),
+        ("pagedown", terminal.KEY_PAGE_DOWN), ("space", ' '), ("insert", terminal.KEY_INSERT),
+    ]
+    for (n, code) in names { if n == low { return .Some((code, mods)) } }
+    if low.len() > 1 && low.starts_with("f") {
+        let n = std.text.parse_u64(low[1..low.len()]) ?? 0
+        if n >= 1 && n <= 12 { return .Some((terminal.KEY_F1 + (n - 1).to_u32(), mods)) }
+    }
+    if rest.len() == 1 && (any || mods != 0) { return .Some(((if mods != 0 { low.byte(0) } else { rest.byte(0) }).to_u32(), mods)) }
+    .None
+}
+
+/// The keys `text` names, in order; a number repeats the one before it. Empty if any word is not a key.
+pub fn keys_named(text: str, any: bool) -> Vec<(u32, u8)> {
+    let out: Vec<(u32, u8)> = []
+    let (word, rest) = split_word(text)
+    while !word.is_empty() {
+        let n = std.text.parse_u64(word) ?? 0
+        if n > 0 && n <= 50 && out.len() > 0 {
+            let last = out[out.len() - 1]
+            for _ in 1..n { out.push(last) }
+        } else if key_named(word, any) is .Some(k) { out.push(k) } else { return [] }
+        let (w, r) = split_word(rest)
+        word = w
+        rest = r
+    }
+    out
+}
+
+/// Where the character at byte `at` ends.
+priv fn char_end(s: str, at: u64) -> u64 {
+    let end = at + 1
+    while end < s.len() && (s.byte(end) & 0xc0) == 0x80 { end += 1 }
+    end
+}
+
+/// `line` cut into pieces at most `w` columns wide: between words, or anywhere if `hard` or a word is
+/// too long. Joined again, the pieces are the line without the spaces it was broken at.
+pub fn wrap(line: str, w: u64, hard: bool) -> Vec<str> {
+    if w < 2 || std.text.str_width(line) <= w { return [line.clone()] }
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < line.len() {
+        let at = from
+        let used: u64 = 0
+        // The byte after the last space that still fits.
+        let gap: u64 = 0
+        while at < line.len() {
+            let end = char_end(line, at)
+            let cw = std.text.str_width(line[at..end])
+            if used + cw > w { break }
+            used += cw
+            at = end
+            if line.byte(at - 1) == ' ' { gap = at }
+        }
+        if at >= line.len() { out.push(line[from..line.len()].clone()); break }
+        if at == from { at = char_end(line, from) }
+        if !hard && line.byte(at) == ' ' { gap = at + 1 }
+        let cut = if hard || gap <= from { at } else { gap }
+        out.push(if hard { line[from..cut].clone() } else { line[from..cut].clone().trim_end() })
+        from = cut
+    }
+    out
+}
+
+/// `s` cut to `w` columns, with `…` where something was left out: at the end, or at the front.
+pub fn cut(s: str, w: u64, front: bool) -> str {
+    if std.text.str_width(s) <= w { return s.clone() }
+    if w == 0 { return "" }
+    if !front {
+        let first = wrap(s, std.num.max(w - 1, 2), true)
+        return "${first[0]}…"
+    }
+    let at: u64 = 0
+    while at < s.len() && std.text.str_width(s[at..s.len()]) > w - 1 { at = char_end(s, at) }
+    "…${s[at..s.len()]}"
+}
+
+/// One message on a page; `head` says who it is from, empty for a page of one text.
+@derive(Eq, Show)
+pub struct Part { pub head: str, pub text: str }
+
+/// A page of plain text over the whole window: what `read`, `swarm` and `help` show.
+pub struct Page {
+    pub parts: Vec<Part> = [],
+    /// The parts wrapped to `w` columns, and which part each line is from.
+    pub lines: Vec<str> = [],
+    pub from: Vec<u64> = [],
+    pub w: u64 = 0,
+    pub top: u64 = 0,
+}
+
+/// Wraps the page to `w` columns, keeping the message at the top there.
+pub fn Page.fit(mut p: Page, w: u64) {
+    if p.w == w { return }
+    let part = if p.top < p.from.len() { p.from[p.top] } else { 0 }
+    p.w = w
+    p.lines.clear()
+    p.from.clear()
+    for i in 0..p.parts.len() {
+        if !p.parts[i].head.is_empty() { p.lines.push("── ${p.parts[i].head} ──"); p.from.push(i) }
+        for line in p.parts[i].text.lines() {
+            // A page has to take little memory and never send a control character on.
+            for piece in wrap(std.text.replace(line, "\t", "    "), w, false) { p.lines.push(piece.clone()); p.from.push(i) }
+        }
+        if i + 1 < p.parts.len() { p.lines.push(""); p.from.push(i) }
+    }
+    p.top = p.start_of(part)
+}
+
+pub fn Page.start_of(p: Page, part: u64) -> u64 {
+    for i in 0..p.from.len() { if p.from[i] == part { return i } }
+    0
+}
+
+/// Moves to the message after or before the one at the top.
+pub fn Page.step(mut p: Page, down: bool) {
+    if p.top >= p.from.len() { return }
+    let part = p.from[p.top]
+    if down { if part + 1 < p.parts.len() { p.top = p.start_of(part + 1) } }
+    // From the middle of a message, first back to its start.
+    else if p.start_of(part) < p.top { p.top = p.start_of(part) }
+    else if part > 0 { p.top = p.start_of(part - 1) }
+}
+
+/// The message at the top of the page.
+pub fn Page.here(p: Page) -> str { if p.top < p.from.len() { p.parts[p.from[p.top]].text.clone() } else { "" } }
+
+/// The messages at the end of a Pi session file: what was asked, answered and reported.
+pub fn pi_parts(text: str) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for line in text.lines() {
+        if !line.contains("\"role\"") && !line.contains("\"orchex-report\"") { continue }
+        let v = try { std.json.decode<std.json.Value>(line)? } catch { std.json.Bad { .. } => continue }
+        let report = get_text(v, "customType") == "orchex-report"
+        let m = if report { v.clone() } else { v.get("message") ?? std.json.Value.Null }
+        let role = get_text(m, "role")
+        if !report && role != "user" && role != "assistant" { continue }
+        let said = ""
+        match m.get("content") ?? std.json.Value.Null {
+            .Str { value } => said = value
+            .List { items } => for k in 0..items.len() { let b = items[k]; if get_text(b, "type") == "text" { said.push(get_text(b, "text")) } }
+            _ => {}
+        }
+        if !said.trim().is_empty() { out.push(Part { head: if report { "report" } else if role == "user" { "you" } else { "chat" }, text: said.trim() }) }
+    }
+    out
+}
+
+/// What `copy ARG` takes from the main chat's messages: the last one not from the person, the last
+/// report, or everything.
+pub fn pick_part(parts: Vec<Part>, arg: str) -> str {
+    if arg == "all" {
+        let all = ""
+        for p in parts { all.push("${p.head}:\n${p.text}\n\n") }
+        return all.trim()
+    }
+    let got = ""
+    for p in parts { if if arg == "report" { p.head == "report" } else { p.head != "you" } { got = p.text.clone() } }
+    got
+}
+
+/// The last `n` lines of `text`.
+pub fn tail_lines(text: str, n: u64) -> str {
+    let all = text.trim_end()
+    let at = all.len()
+    let left = n
+    while at > 0 {
+        if all.byte(at - 1) == '\n' { left -= 1; if left == 0 { break } }
+        at -= 1
+    }
+    all[at..all.len()].clone()
+}
+
+/// Terminals drop a clipboard text that is too long, so only the end of one is sent.
+priv const CLIP_MAX: u64 = 54_000
+
+/// The escape sequence that puts `text` on the clipboard of the machine the person is at, and
+/// whether all of it fit.
+pub fn clip_code(text: str) -> (str, bool) {
+    let at = if text.len() > CLIP_MAX { text.len() - CLIP_MAX } else { 0 }
+    let whole = at == 0
+    while at < text.len() && (text.byte(at) & 0xc0) == 0x80 { at += 1 }
+    ("\x1b]52;c;${std.enc.base64_str(text[at..text.len()], .Standard)}\x07", whole)
+}

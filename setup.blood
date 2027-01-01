@@ -1,0 +1,138 @@
+/// A project's setup command: what puts in a new worktree the things git does not, such as installed
+/// packages and `.env`. It runs in the session's own shell before the agent, so a slow one holds up
+/// nothing but that session.
+namespace orchex
+
+/// How long a session waits for the person to say what the command is.
+priv const ASK_SECONDS: u64 = 600
+
+pub fn setup_minutes(config: str, dir: str) -> u64 {
+    let n = std.text.parse_u64(project_value(config, dir, "setup_minutes")) ?? 10
+    std.num.clamp(n, 1, 1440)
+}
+
+/// Runs `cmd` with its output on the screen and added to `log`. It gets a process group, so that
+/// what it started ends with it when it is late or the session is closed, and no keyboard, so that a
+/// question in it can't wait for ever. Prints its exit code, or `late`.
+priv const RUN_SETUP: str = r#"
+set -m
+printf '\n$ %s\n' "$SETUP" >>"$LOG" || exit 1
+tail -n 0 -f "$LOG" >&2 & t=$!
+/bin/sh -c "$SETUP" </dev/null >>"$LOG" 2>&1 & p=$!
+stop() { kill -TERM -- "-$p"; sleep 1; kill -KILL -- "-$p"; kill "$t"; } 2>/dev/null
+trap 'stop; exit 1' HUP INT TERM
+end=$(( $(date +%s) + LIMIT )); late=
+while kill -0 "$p" 2>/dev/null; do
+  if [ "$(date +%s)" -ge "$end" ]; then late=1; stop; break; fi
+  sleep 0.1
+done
+wait "$p" 2>/dev/null; code=$?
+sleep 0.2; kill "$t" 2>/dev/null
+if [ -n "$late" ]; then echo late; else echo "$code"; fi
+"#
+
+/// Runs setup command `cmd` in `dir`, a worktree of the project in `project`. Empty when it worked,
+/// else why not. In the command `$ORCHEX_PROJECT` is the project's own folder.
+pub fn run_setup(cmd: str, dir: str, project: str, log: str, minutes: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let _ = try { std.sys.Fs.make_dir_all(log[0..log.len() - base_name(log).len() - 1].clone())?; true } catch { std.sys.IoError { .. } => false }
+    let env = plain_env()
+    for kv in ["ORCHEX_PROJECT=$project", "SETUP=$cmd", "LOG=$log", "LIMIT=${minutes * 60}"] { env.push(kv.clone()) }
+    let r = run_in(dir, "/bin/sh", ["-c", RUN_SETUP], env, true)
+    let code = r.out.trim()
+    if code == "0" { return "" }
+    let what = if code == "late" { "it was stopped after $minutes ${if minutes == 1 { "minute" } else { "minutes" }}" } else if code.is_empty() { "it was interrupted" } else { "it ended with code $code" }
+    "$cmd: $what. Its output is in $log"
+}
+
+priv fn is_there(dir: str, name: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(std.path.join(dir, name)) ?? false }
+
+/// What the project's folder has that its fresh copy in `dir` lacks and work there usually needs,
+/// and a command that would bring it. Only the usual names: everything git ignores would be noise.
+pub fn lacks(project: str, dir: str) -> (Vec<str>, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let names: Vec<str> = []
+    let steps: Vec<str> = []
+    let found: Vec<str> = []
+    for f in [".env", ".env.local", ".envrc", "local.properties"] {
+        if is_there(dir, f) || !is_there(project, f) { continue }
+        names.push(f.clone())
+        // One git does not ignore would end up in the session's commit, so that is not suggested.
+        if git(dir, ["check-ignore", "-q", f.clone()]) is .Ok(_) { steps.push("cp \"$$ORCHEX_PROJECT/$f\" .") }
+    }
+    for (folder, lock, way) in [
+        ("node_modules", "package-lock.json", "npm ci"), ("node_modules", "pnpm-lock.yaml", "pnpm install --frozen-lockfile"),
+        ("node_modules", "yarn.lock", "yarn install --frozen-lockfile"), ("node_modules", "bun.lock", "bun install --frozen-lockfile"),
+        ("node_modules", "bun.lockb", "bun install --frozen-lockfile"), ("node_modules", "package.json", "npm install --no-package-lock"),
+        (".venv", "uv.lock", "uv sync"), (".venv", "poetry.lock", "poetry install"),
+        (".venv", "requirements.txt", "python3 -m venv .venv && .venv/bin/pip install -r requirements.txt"),
+        ("venv", "requirements.txt", "python3 -m venv venv && venv/bin/pip install -r requirements.txt"),
+        ("vendor", "composer.lock", "composer install"), ("vendor", "Gemfile.lock", "bundle install"), ("Pods", "Podfile.lock", "pod install"),
+    ] {
+        if is_there(dir, folder) || !is_dir(std.path.join(project, folder)) || found.contains(folder) { continue }
+        if !names.contains(folder) { names.push(folder.clone()) }
+        if is_there(dir, lock) { steps.push(way.clone()); found.push(folder.clone()) }
+    }
+    (names, std.text.join(steps, " && "))
+}
+
+/// Asks the person for the setup command: on this session's screen, and through the main chat. The
+/// first answer wins, wherever it is given, also one meant for another session of the project.
+priv fn ask_setup(home: str, sid: u32, t: Tree, names: Vec<str>, offer: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock }
+{
+    let name = base_name(t.project)
+    let path = std.path.join(home, "config")
+    let why = "$name has no setup command, and a new worktree of it lacks ${std.text.join(names, ", ")}."
+    let _ = call_daemon(home, sid, Call { op: "setup_ask", text: "$why ${if offer.is_empty() { "" } else { "Suggested: $offer\n" }}The person answers with ::setup COMMAND, or ::setup none to go without, or by telling the main chat. The session starts once they have, and after ${ASK_SECONDS / 60} minutes without it." })
+    std.sys.Stdio.eprintln("\n$why\nWhat should run in each new worktree?${if offer.is_empty() { " Type a command, or none." } else { " Press Enter for the one below, or type another, or none.\n\n  $offer" }}\n")
+    let end = wall_seconds() + ASK_SECONDS
+    while wall_seconds() < end {
+        let set = project_value(read_or_empty(path), t.project, "setup")
+        if !set.is_empty() { return set }
+        let r = run_in(home, "/bin/bash", ["-c", "read -t 1 -r x </dev/tty && printf 'x%s' \"$$x\""], plain_env(), false)
+        if !r.ok { std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 }); continue }
+        let said = r.out[1..r.out.len()].trim().clone()
+        if said.is_empty() { said = offer.clone() }
+        if said.is_empty() { continue }
+        if !save_text(path, set_config(read_or_empty(path), [(key_for(home, t.project, "setup"), said.clone())])) { std.sys.Stdio.eprintln("Could not write $path.") }
+        return said
+    }
+    ""
+}
+
+/// Gets the worktree that `dir` is in ready for its agent, and prints what the agent should know. It
+/// runs again only when it has not worked in this folder yet, or the command is another one.
+pub fn prepare_tree(home: str, dir: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock }
+{
+    let sid = (std.text.parse_u64(std.sys.Env.var("ORCHEX_SESSION") ?? "") ?? 0).to_u32()
+    for t in all_trees(home) {
+        if !t.gone.is_empty() || work_dir(t) != dir { continue }
+        let config = read_or_empty(std.path.join(home, "config"))
+        let cmd = project_value(config, t.project, "setup")
+        let asked = false
+        if cmd.is_empty() {
+            let (names, offer) = lacks(t.project, dir)
+            if names.len() == 0 { return 0 }
+            asked = true
+            cmd = ask_setup(home, sid, t, names, offer)
+        }
+        if !cmd.is_empty() && cmd != "none" && cmd != t.ready {
+            let _ = call_daemon(home, sid, Call { op: "setup_on" })
+            std.sys.Stdio.eprintln("Setting up: $cmd")
+            let before = git_text(t.path, ["status", "--porcelain"])
+            let head = git_text(t.path, ["rev-parse", "HEAD"])
+            let why = run_setup(cmd, dir, t.project, "${std.path.join(home, "setup")}/${t.id}.log", setup_minutes(config, t.project))
+            let spilled: Vec<str> = []
+            // The session that was here last may be having its work committed right now, these with it.
+            for l in (git_text(t.path, ["diff", "--name-only", "--diff-filter=A", head, "HEAD"])).lines() { if !l.is_empty() && spilled.len() < 6 { spilled.push(l.clone()) } }
+            for l in (git_text(t.path, ["status", "--porcelain"])).lines() { if l.len() > 3 && !before.contains(l) && spilled.len() < 6 { spilled.push(l[3..l.len()].clone()) } }
+            let _ = note(home, TreeEvent { ev: "setup", tree: t.id.clone(), sid, ran: cmd.clone(), text: why.clone(), spilled: std.text.join(spilled, ", ") })
+            if !why.is_empty() { std.sys.Stdio.eprintln("The setup command failed; the agent starts anyway. $why") }
+            say(if why.is_empty() { "\n\nThe project's setup command has already run in your copy: $cmd" } else { "\n\nThe project's setup command failed in your copy, so something may be missing. $why. If that keeps you from the task, say so in your reply." })
+            asked = true
+        }
+        if asked { let _ = call_daemon(home, sid, Call { op: "setup_off" }) }
+        return 0
+    }
+    0
+}

@@ -1,0 +1,110 @@
+/// Orchex: one terminal for every project and agent session.
+namespace orchex
+
+priv const USAGE: str = "orchex            open Orchex
+orchex <folder>   open Orchex with that folder as a project
+orchex stop       stop every session and the background process
+orchex swarm      run a build swarm; says how
+orchex worktrees          every session's worktree: branch, commits, whether it merges
+orchex worktrees <name>   one of them; worktrees prune removes the merged ones
+orchex merge <name>...    test and merge sessions' branches, one at a time; --all for every one
+orchex resolve <name>     have its session sort out conflicts
+orchex discard <name>     throw a session's work away, keeping it as a commit
+orchex doctor     which agent programs are installed, and their versions
+orchex doctor <name>    try one: asks it for one word, which its own account pays for
+orchex size       check this terminal, when the screen looks wrong
+"
+
+pub fn main() -> u8
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Stdio,
+    }
+{
+    provide { std.os.Libc, std.os.ExitCleanup, pty.PtySys, terminal.HostSys, terminal.TermWakeCtlSys } { run() }
+}
+
+priv fn run() -> u8
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Stdio,
+        std.os.Libc, std.os.ExitCleanup, pty.PtySys, terminal.HostSys, terminal.TermWakeCtlSys
+    }
+{
+    let home = home_dir()
+    let arg = std.sys.Env.arg(0) ?? ""
+    if arg == "daemon" {
+        return try { serve(home)?; 0 } catch { e => { std.sys.Stdio.eprintln("orchex daemon: $e"); 1 } }
+    }
+    if arg == "hook" { run_hook(home); return 0 }
+    if arg == "version" {
+        let sid = (std.text.parse_u64(std.sys.Env.arg(1) ?? "") ?? 0).to_u32()
+        note_version(home, sid, std.sys.Env.arg(2) ?? "", std.sys.Env.arg(3) ?? "", std.sys.Env.arg(4) ?? "")
+        return 0
+    }
+    if arg == "doctor" { return doctor(home, std.sys.Env.arg(1) ?? "") }
+    if arg == "scan" { return if scan_to_catalog(home) { 0 } else { 1 } }
+    if arg == "node" { return run_node(home) }
+    if arg == "enter" { return enter_tree(home, std.sys.Env.arg(1) ?? "", std.sys.Env.arg(2) ?? "", std.sys.Env.arg(3) ?? "", std.sys.Env.arg(4) ?? "") }
+    if arg == "prepare" { return prepare_tree(home, std.sys.Env.arg(1) ?? "") }
+    if arg == "seal" { seal_tree(home, std.sys.Env.arg(1) ?? "", (std.text.parse_u64(std.sys.Env.arg(2) ?? "") ?? 0).to_u32()); return 0 }
+    if arg == "worktrees" || arg == "merge" || arg == "resolve" || arg == "discard" { return tree_command(home, arg) }
+    if arg == "sweep" { let id = std.sys.Env.arg(1) ?? ""; tell_kept(home, id, sweep(home, id), true); return 0 }
+    if arg == "swarm" { return swarm_command(home) }
+    if arg == "size" { say(size_report(home)); return 0 }
+    if arg == "stop" {
+        say(if stop_daemon(home) { "Orchex stopped.\n" } else { "Orchex was not running.\n" })
+        return 0
+    }
+    if arg.starts_with("-") { say(USAGE); return 0 }
+    if std.sys.Env.var("ORCHEX_SESSION") is .Some(_) {
+        say("You are already inside Orchex.\n")
+        return 1
+    }
+    let add = ""
+    if !arg.is_empty() {
+        add = std.sys.Fs.resolve(arg) ?? ""
+        if !is_dir(add) { std.sys.Stdio.eprintln("orchex: no such folder: $arg"); return 1 }
+    }
+    let .Some((sock, fresh)) = reach_daemon(home) else {
+        std.sys.Stdio.eprintln("orchex: the background process did not start; see $home/daemon.log")
+        return 1
+    }
+    match run_ui(home, sock, add, fresh) {
+        .Asked => { say("Left Orchex. Sessions keep running; run orchex to return.\n"); 0 }
+        .Lost => { std.sys.Stdio.eprintln("orchex: the background process stopped"); 1 }
+        .Outdated => {
+            std.sys.Stdio.eprintln("orchex: the running background process is from an older version.\nRun orchex stop, which ends its sessions, then orchex.")
+            1
+        }
+    }
+}
+
+/// A harness with `reports = hooks` runs this on its own events, given as JSON on standard input, so its sessions can
+/// say what they are doing. It prints nothing: Claude would read that as instructions.
+priv fn run_hook(home: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+    let sid = std.text.parse_u64(std.sys.Env.var("ORCHEX_SESSION") ?? "") ?? 0
+    if sid == 0 { return }
+    let input = std.bytes.Bytes.new()
+    loop { if (std.sys.Stdio.read_in(mut input) ?? 0) == 0 { break } }
+    let c = try {
+        let v = std.json.decode<std.json.Value>(input.to_str()?)?
+        let _ = v.get("hook_event_name")?
+        // Sessions started by an older daemon do not say; they can only be Claude.
+        let name = std.sys.Env.var("ORCHEX_HARNESS") ?? "claude"
+        hook_call(harness_for(read_harnesses(read_or_empty(harnesses_path(home))).list, name), v)
+    } catch { _ => return }
+    let _ = call_daemon(home, sid.to_u32(), c)
+}
+
+/// Prints to standard output; a closed one is not worth failing over.
+priv fn say(text: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => {} }
+}
+
+/// Looks for projects and saves the list. The daemon runs this as its own process, so a slow disk
+/// never holds up a session.
+priv fn scan_to_catalog(home: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(user) = std.sys.Env.var("HOME") else { return false }
+    let text = ""
+    for f in scan_projects(user, read_or_empty(std.path.join(home, "config"))) { text.push(f.dir); text.push("\n") }
+    save_text(catalog_path(home), text)
+}

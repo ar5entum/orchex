@@ -1,0 +1,35 @@
+namespace orchex
+
+priv fn sent(term: vt.Terminal, code: u32, mods: u8, key: u32) -> str {
+    let .Some(ev) = to_vt_key(code, mods, terminal.KEY_PRESS, key) else { return "<none>" }
+    term.encode_key(ev, .Both).to_str() ?? "<bad>"
+}
+
+test "typing reaches a plain shell unchanged" {
+    let t = vt.Terminal.new(5, 20)
+    assert sent(t, 'a', 0, 0) == "a"
+    assert sent(t, 'A', terminal.MOD_SHIFT, 'a') == "A"
+    assert sent(t, '?', terminal.MOD_SHIFT, '/') == "?"
+    assert sent(t, 0xe9, 0, 0) == "é"
+    assert sent(t, ' ', 0, 0) == " "
+    assert sent(t, terminal.KEY_ENTER, 0, 0) == "\r"
+    assert sent(t, terminal.KEY_TAB, 0, 0) == "\t"
+    assert sent(t, terminal.KEY_BACKSPACE, 0, 0) == "\x7f"
+    assert sent(t, terminal.KEY_ESCAPE, 0, 0) == "\x1b"
+}
+
+test "control, alt and arrows" {
+    let t = vt.Terminal.new(5, 20)
+    assert sent(t, 'c', terminal.MOD_CTRL, 'c') == "\x03"
+    assert sent(t, 'b', terminal.MOD_CTRL, 0) == "\x02"
+    assert sent(t, 'f', terminal.MOD_ALT, 'f') == "\x1bf"
+    assert sent(t, terminal.KEY_UP, 0, 0) == "\x1b[A"
+    t.feed_str("\x1b[?1h")
+    assert sent(t, terminal.KEY_UP, 0, 0) == "\x1bOA"
+}
+
+test "shift+enter is distinct once an agent asks for the Kitty keyboard" {
+    let t = vt.Terminal.new(5, 20)
+    t.feed_str("\x1b[>1u")
+    assert sent(t, terminal.KEY_ENTER, terminal.MOD_SHIFT, 0) == "\x1b[13;2u"
+}

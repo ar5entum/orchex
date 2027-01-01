@@ -1,0 +1,39 @@
+namespace orchex
+
+priv fn known(names: Vec<str>) -> Vec<Known> {
+    let out: Vec<Known> = []
+    for n in names { out.push(Known { name: n.clone(), dir: "/c/$n" }) }
+    out
+}
+
+test "a project is found by exact name before part of one, however it is spelled" {
+    let k = known(["billing", "billing-app", "web_site"])
+    assert find_project(k, "billing") is .One(p) && p.name == "billing"
+    assert find_project(k, "Billing App") is .One(p) && p.name == "billing-app"
+    assert find_project(k, "/c/web_site") is .One(_)
+    assert find_project(k, "website") is .One(_)
+    assert find_project(k, "bill") is .Many(m) && m.len() == 2
+    assert find_project(k, "nope") == .Nothing
+    assert find_project(k, " ") == .Nothing
+}
+
+test "folders sharing a name are told apart by their parent" {
+    let k = name_projects(["/a/one/api", "/a/two/api", "/a/web"])
+    assert k[0].name == "one/api" && k[1].name == "two/api" && k[2].name == "web"
+    assert find_project(k, "api") is .Many(_)
+    assert find_project(k, "two/api") is .One(_)
+}
+
+test "home, code, temporary and hidden folders are not projects" {
+    let roots: Vec<str> = ["/u/code"]
+    for d in ["/", "/u", "/u/code", "/u/Documents", "/tmp/x", "/private/tmp/x", "/u/code/a/.claude/worktrees/b", "relative"] {
+        assert !is_project_dir(d, "/u", roots)
+    }
+    for d in ["/u/code/a", "/u/Documents/tex", "/u/dotfiles", "/opt/work"] { assert is_project_dir(d, "/u", roots) }
+}
+
+test "paths" {
+    assert expand_home("~/x", "/u") == "/u/x"
+    assert expand_home("/x/~", "/u") == "/x/~"
+    assert claude_slug("/Users/me/my_app.v2") == "-Users-me-my-app-v2"
+}

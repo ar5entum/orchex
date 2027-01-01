@@ -1,0 +1,99 @@
+/// The splash: the wordmark over noise, for a moment, when Orchex itself has just been started. It is
+/// one frame, drawn while the background process and the main chat start, so nothing waits for it.
+namespace orchex
+
+/// How long it stays. Any key ends it sooner.
+pub const SPLASH_NS: u64 = 900_000_000
+
+/// What decides whether it is shown.
+pub struct Scene {
+    /// This run started the background process, so it is not coming back to one.
+    pub fresh: bool,
+    /// Both standard input and output are a terminal.
+    pub tty: bool,
+    pub term: str,
+    /// `ORCHEX_SPLASH`, and `splash` in the config; empty where not set.
+    pub env: str = "",
+    pub setting: str = "",
+    pub cols: u64,
+    pub rows: u64,
+}
+
+priv fn says_off(s: str) -> bool {
+    for w in ["off", "no", "0", "false", "never"] { if s.trim().lower() == w { return true } }
+    false
+}
+
+pub fn shows_splash(s: Scene) -> bool {
+    s.fresh && s.tty && !s.term.is_empty() && s.term != "dumb" && !says_off(s.env) && !says_off(s.setting)
+        && s.cols >= BRAND_W + 4 && s.rows >= BRAND.len() + 4
+}
+
+/// The value of `splash` in the config, or empty.
+pub fn splash_setting(config: str) -> str {
+    let out = ""
+    for raw in config.lines() { if config_line(raw) is .Some((key, val)) && key == "splash" { out = val } }
+    out
+}
+
+/// What a key does while the splash is up. Every key ends it. Enter, space and escape are what people
+/// press to get past a screen; any other is the start of something and still gets where it was going.
+@derive(Copy, Eq, Show)
+pub enum Skip { Stay, End, EndAndPass }
+
+pub fn splash_event(ev: terminal.Event) -> Skip {
+    match ev {
+        .Key { code, kind, .. } => if kind == terminal.KEY_RELEASE { .Stay }
+            else if code == terminal.KEY_ENTER || code == terminal.KEY_ESCAPE || code == ' ' { .End } else { .EndAndPass }
+        .Mouse { kind, .. } => if kind == terminal.MOUSE_PRESS { .End } else { .Stay }
+        .Paste { .. } => .EndAndPass
+        _ => .Stay
+    }
+}
+
+/// `a` with `part` of 256 of `b` in it.
+pub fn blend(a: u32, b: u32, part: u32) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] {
+        let x = (a >> shift) & 0xff
+        let y = (b >> shift) & 0xff
+        out |= ((x * (256 - part) + y * part) / 256) << shift
+    }
+    out
+}
+
+/// From nothing to dense.
+priv const RAMP: str = "  ..:;-=+*#%@"
+
+/// A number that looks random and is always the same for the same place and seed.
+priv fn grain(x: u64, y: u64, seed: u64) -> u64 {
+    let h = (x * 374_761_393 + y * 668_265_263 + seed % 1_000_003 * 97_531) % 4_294_967_296
+    h = ((h ^ (h >> 13)) * 1_274_126_177) % 4_294_967_296
+    (h ^ (h >> 16)) & 0xff
+}
+
+/// One row of noise: thin at the top of the window and dense at the bottom.
+pub fn noise_row(y: u64, cols: u64, rows: u64, seed: u64) -> str {
+    let out = ""
+    let top = RAMP.len() - 1
+    for x in 0..cols {
+        let level = (grain(x, y, seed) * (y + 2) * top / (255 * (rows + 1)))
+        let at = std.num.min(level, top)
+        out.push(RAMP[at..at + 1])
+    }
+    out
+}
+
+/// Draws it over the whole window. A row has one colour, so a frame stays small on a slow link.
+pub fn draw_splash(mut g: terminal.Grid, cols: u64, rows: u64, seed: u64, t: Theme) {
+    terminal.hide_cursor(mut g)
+    fill(mut g, Rect { x: 0, y: 0, w: cols, h: rows }, ink(t.fg, t.bg))
+    for y in 0..rows {
+        let part = (24 + 120 * (y + 1) / rows).to_u32()
+        let _ = put(mut g, 0, y, cols, noise_row(y, cols, rows, seed), ink(blend(t.bg, t.accent, part), t.bg))
+    }
+    let x = (cols - BRAND_W) / 2
+    let y = (rows - BRAND.len()) / 2
+    fill(mut g, Rect { x: x - 2, y: y - 1, w: BRAND_W + 4, h: BRAND.len() + 2 }, ink(t.fg, t.bg))
+    for i in 0..BRAND.len() { let _ = put(mut g, x, y + i, BRAND_W, BRAND[i], bold(ink(t.accent, t.bg))) }
+}

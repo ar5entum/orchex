@@ -1,0 +1,1387 @@
+/// The background process that owns every session. It keeps each agent's pseudo-terminal and
+/// screen alive, so closing the UI never stops work.
+namespace orchex
+
+priv const TOK_LISTEN: u64 = 0
+priv const TOK_CLIENT: u64 = 1 << 40
+priv const TOK_PTY: u64 = 1 << 41
+priv const TOK_MASK: u64 = (1 << 40) - 1
+
+/// Scrollback rows a client gets when it attaches.
+priv const REPLAY_ROWS: u64 = 2000
+/// A client this far behind is dropped instead of growing the daemon without limit.
+priv const MAX_CLIENT_BACKLOG: u64 = 67_108_864
+/// How soon to retry a socket or terminal that would not take all its bytes.
+priv const RETRY_NS: u64 = 4_000_000
+
+pub struct Session {
+    pub info: SessionInfo,
+    p: pty.Pty,
+    fd: i32,
+    term: vt.Terminal,
+    tx: std.bytes.Bytes,
+    harness: Harness,
+    /// The conductor gave it work and has not had a report yet.
+    owed: bool,
+    /// The conductor started it.
+    ours: bool,
+    /// What it passed to the report tool in this run.
+    said: str,
+    /// Messages that came before its extension was ready.
+    inbox: Vec<str>,
+    /// Whether it can take a message yet. A program still starting would lose one.
+    ready: bool,
+    /// Nobody named it, so it is named after what it turns out to be about.
+    unnamed: bool,
+    /// For one whose screen is read: when to look next, 0 for not.
+    look: u64,
+    /// When it last printed or was given something to do, and when its screen last went quiet, 0 for not.
+    stirred: u64,
+    calm: u64,
+    /// Whether it has been seen working since it was last given something to do.
+    began: bool,
+    /// The end of its screen when it was last looked at.
+    shown: str,
+    /// Its program, which file that was when it started, and that file's version once known.
+    program: str,
+    stamp: str,
+    version: str,
+    /// The worktree it works in, or empty.
+    tree: str,
+    /// A report that waits for what the worktree has to be committed.
+    held: str,
+    /// Its worktree is being set up, so there is no agent yet.
+    setting: bool,
+}
+
+pub struct Client {
+    fd: i32,
+    rx: std.bytes.Bytes,
+    tx: std.bytes.Bytes,
+    gone: bool,
+    /// A UI, which gets state and output.
+    ui: bool,
+    /// The session whose extension this is, 0 for none.
+    sid: u32,
+}
+
+/// Everything but the sessions, which are linear and so live in their own list.
+pub struct Daemon {
+    poll: std.sys.Poller,
+    clients: Vec<Client>,
+    projects: Vec<ProjectInfo>,
+    next_id: u32,
+    home: str,
+    /// Where programs are looked for.
+    path: str,
+    theme: Theme,
+    themes: Vec<Theme>,
+    stop: bool,
+    open: u32,
+    scope: u32,
+    reports: Vec<Report>,
+    /// Sessions to press Enter in, and when.
+    enters: Vec<(u64, u32)>,
+    /// Sessions that have started and get their waiting messages, and when.
+    starts: Vec<(u64, u32)>,
+    /// Claude Code sessions that should be up by now, and when to look.
+    checks: Vec<(u64, u32)>,
+    /// Reports that wait for a commit, and until when.
+    holds: Vec<(u64, u32)>,
+    /// Build swarms that are not over yet.
+    swarms: Vec<Swarm>,
+    /// The wrappers now running.
+    runs: Vec<Run>,
+    /// Swarm reports on their way to the conductor: which client was sent them, and which swarm.
+    handed: Vec<(i32, Report)>,
+    /// Swarms with worktrees to clean up after.
+    sweeps: Vec<str>,
+    /// Swarms being swept, and until when their reports wait for that.
+    saving: Vec<(u64, str)>,
+    /// The wall clock at the start of this pass, in seconds since 1970, for the logs.
+    wall: u64,
+}
+
+pub fn socket_path(home: str) -> str { std.path.join(home, "daemon.sock") }
+
+/// Orchex's own directory: `$ORCHEX_HOME`, or `~/.orchex`.
+pub fn home_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("ORCHEX_HOME") is .Some(h) && !h.is_empty() { return h }
+    std.path.join(std.sys.Env.var("HOME") ?? "/tmp", ".orchex")
+}
+
+pub fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+/// Replaces `path` in one step, so a crash never leaves half a file.
+pub fn save_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let tmp = "$path.tmp"
+    try {
+        std.sys.write_text(tmp, text)?
+        std.sys.Fs.rename(tmp, path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn base_name(dir: str) -> str {
+    let end = dir.len()
+    while end > 1 && dir.byte(end - 1) == '/' { end -= 1 }
+    let at = end
+    while at > 0 && dir.byte(at - 1) != '/' { at -= 1 }
+    if at == end { dir.clone() } else { dir[at..end].clone() }
+}
+
+/// Adds `dir` unless it is already a project, and answers its id.
+pub fn add_project(mut projects: Vec<ProjectInfo>, mut next_id: u32, dir: str) -> u32 {
+    for p in projects { if p.dir == dir { return p.id } }
+    let id = next_id
+    next_id += 1
+    projects.push(ProjectInfo { id, name: base_name(dir), dir: dir.clone() })
+    id
+}
+
+/// The escape sequences that rebuild `t` in a fresh terminal of the same size: its text, then the
+/// modes and cursor the text alone does not carry.
+pub fn replay_of(t: vt.Terminal) -> str {
+    let m = t.modes()
+    // `format_vt` writes the active screen but not which one it is.
+    let out = if t.is_alt_screen() { "\x1b[?1049h\x1b[H" } else { "" }
+    out.push(t.format_vt(if t.is_alt_screen() { 0 } else { REPLAY_ROWS }))
+    if m.bracketed_paste { out.push("\x1b[?2004h") }
+    if m.app_cursor { out.push("\x1b[?1h") }
+    if m.focus_events { out.push("\x1b[?1004h") }
+    match m.mouse_tracking {
+        .None => {}
+        .X10 => out.push("\x1b[?9h")
+        .Normal => out.push("\x1b[?1000h")
+        .Button => out.push("\x1b[?1002h")
+        .Any => out.push("\x1b[?1003h")
+    }
+    if m.mouse_encoding is .Sgr { out.push("\x1b[?1006h") }
+    let k = t.kitty_flags().bits()
+    if k != 0 { out.push("\x1b[=${k}u") }
+    if !m.cursor_visible { out.push("\x1b[?25l") }
+    let c = t.cursor()
+    out.push("\x1b[${c.row + 1};${c.col + 1}H")
+    out
+}
+
+/// How a session starts: the shell line, and what it runs.
+priv struct Launch { prog: str, args: Vec<str>, harness: Harness, program: str }
+
+/// The program and arguments a session runs, or why it can't. Agents Orchex knows how to talk to
+/// are given what they need to talk back.
+priv fn command_for(req: SpawnReq, agents: Agents, conductor: str, path: str) -> Result<Launch, str> needs { std.sys.Env, std.sys.Fs } {
+    if req.kind == "shell" { return .Ok(Launch { prog: std.sys.Env.var("SHELL") ?? "/bin/zsh", args: ["-l"], harness: Harness {}, program: "" }) }
+    let main = req.kind == "conductor"
+    let name = if main { conductor.clone() } else { req.agent.clone() }
+    let cmd = match agents.find(name) { .Ok(c) => c, .Err(why) => return .Err("$why in the config") }
+    let harness = harness_for(agents.harnesses, cmd)
+    if main && harness.conductor.is_empty() { return .Err("the conductor has to be a Pi agent for now; $name runs ${harness.name}") }
+    let gone = harness.missing(cmd, path)
+    if !gone.is_empty() { return .Err(gone) }
+    .Ok(Launch { prog: "/bin/sh", args: ["-c", harness.line(cmd, req.resume, main, !req.task.is_empty())], harness, program: which(program_of(cmd), path) ?? "" })
+}
+
+priv enum Io { Moved(u64), Blocked, Closed }
+
+priv fn io_of(e: std.sys.IoError) -> Io {
+    match e.kind {
+        .WouldBlock | .TimedOut => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Closed },
+        _ => .Closed,
+    }
+}
+
+/// Sends what the socket takes of `tx` now. False once the peer is gone.
+pub fn sock_flush(fd: i32, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    while tx.len() > 0 {
+        let f = std.os.from_raw(fd)
+        let r: Io = try { .Moved(std.sys.Net.send_from(f, tx, 0)?) } catch { e => io_of(e) }
+        let _ = std.os.into_raw(move f)
+        match r {
+            .Moved(n) => { if n == 0 { return true }; tx.consume(n) }
+            .Blocked => return true
+            .Closed => return false
+        }
+    }
+    true
+}
+
+/// Waits for the next bytes on a blocking socket. False once the peer is gone.
+pub fn sock_read(fd: i32, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let n = std.sys.Net.recv_upto(f, mut rx, 65536) ?? 0
+    let _ = std.os.into_raw(move f)
+    n > 0
+}
+
+/// Reads what the socket has now, up to a bounded amount. False once the peer is gone.
+pub fn sock_fill(fd: i32, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    for _ in 0..16u64 {
+        let f = std.os.from_raw(fd)
+        let r: Io = try { .Moved(std.sys.Net.recv_upto(f, mut rx, 65536)?) } catch { e => io_of(e) }
+        let _ = std.os.into_raw(move f)
+        match r {
+            .Moved(n) => if n == 0 { return false }
+            .Blocked => return true
+            .Closed => return false
+        }
+    }
+    true
+}
+
+pub fn sock_close(fd: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(fd))
+}
+
+priv fn pty_flush(mut s: Session) needs { pty.PtySys, std.os.Libc } {
+    while s.info.alive && s.tx.len() > 0 {
+        let r: Io = try { .Moved(s.p.write_some(s.tx.view_of())?) } catch { e => io_of(e) }
+        match r {
+            .Moved(n) => { if n == 0 { return }; s.tx.consume(n) }
+            .Blocked => return
+            .Closed => { s.tx.clear(); return }
+        }
+    }
+}
+
+priv fn state_json(d: Daemon, ss: [Session]) -> str {
+    let infos: Vec<SessionInfo> = []
+    for s in ss { if s.info.kind != "node" { infos.push(s.info.clone()) } }
+    std.json.encode(State { projects: d.projects.clone(), sessions: move infos, open: d.open, version: PROTO_VERSION, scope: d.scope, held: held_count(d), jobs: true })
+}
+
+priv fn held_count(d: Daemon) -> u64 {
+    let n: u64 = 0
+    for r in d.reports { if !in_scope(d.scope, r.project) { n += 1 } }
+    n
+}
+
+priv fn broadcast(mut d: Daemon, kind: u8, sid: u32, data: [u8]) {
+    for c in mut d.clients { if c.ui { push_frame(mut c.tx, kind, sid, data) } }
+}
+
+priv fn broadcast_state(mut d: Daemon, ss: [Session]) {
+    let js = state_json(d, ss)
+    broadcast(mut d, MSG_STATE, 0, js)
+}
+
+priv fn save_projects(d: Daemon) needs { std.sys.Fs } {
+    let text = ""
+    for p in d.projects { text.push(p.dir); text.push("\n") }
+    let _ = save_text(std.path.join(d.home, "projects"), text)
+}
+
+priv fn index_of(ss: [Session], sid: u32) -> Option<u64> {
+    for i in 0..ss.len() { if ss[i].info.id == sid { return .Some(i) } }
+    .None
+}
+
+/// `base` with the lowest number not in `taken`.
+pub fn free_name(base: str, taken: Vec<str>) -> str {
+    let n: u64 = 1
+    while taken.contains("$base $n") { n += 1 }
+    "$base $n"
+}
+
+priv fn session_name(req: SpawnReq, agents: Agents, ss: [Session]) -> str {
+    if req.kind != "agent" { return req.kind.clone() }
+    let title = clean_title(req.title)
+    let taken: Vec<str> = []
+    for s in ss { if s.info.project == req.project { taken.push(s.info.name.clone()) } }
+    if !title.is_empty() { return if taken.contains(title) { free_name(title, taken) } else { title } }
+    free_name(split_spec(if req.agent.is_empty() { agents.default } else { req.agent }).0, taken)
+}
+
+/// A number for a session or swarm. It is written down first, so no later daemon gives it out again.
+/// `.None` when it could not be.
+pub fn take_id(mut d: Daemon) -> Option<u32> needs { std.sys.Fs } {
+    let id = d.next_id
+    d.next_id += 1
+    if save_text(ids_path(d.home), "${d.next_id}\n") { .Some(id) } else { .None }
+}
+
+priv fn ids_path(home: str) -> str { std.path.join(home, "next-id") }
+
+pub fn quoted(s: str) -> str { "'${std.text.replace(s, "'", "'\\''")}'" }
+
+priv fn no_git(name: str) -> str { "$name is not a git project, so a session can't have its own copy of it. Run git init and commit there, or let sessions share the folder: ::isolate off" }
+
+/// Starts a session, or answers why it could not.
+priv fn spawn(mut d: Daemon, mut ss: Vec<Session>, req: SpawnReq) -> Result<u32, str>
+    needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Poll, std.sys.Fs, std.sys.Process }
+{
+    // Read each time, so an edit to the config needs no restart.
+    let config = read_or_empty(std.path.join(d.home, "config"))
+    let dir = dir_of(d, req.project)
+    let agents = load_agents(d.home, dir, d.path)
+    if req.kind == "job" {
+        let id = take_id(mut d) ?? d.next_id - 1
+        let words: Vec<str> = []
+        for w in req.task.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+        let info = SessionInfo { id, project: req.project, name: clean_title(req.task), kind: "job", alive: true }
+        let me = std.sys.Process.self_path() ?? "orchex"
+        let at = if dir.is_empty() { d.home.clone() } else { dir }
+        return match open_pty(mut d, mut ss, info, at, std.num.clamp(req.rows, 2, 500), std.num.clamp(req.cols, 2, 1000), me, words, "", "") { .Ok(_) => .Ok(id), .Err(why) => .Err(why) }
+    }
+    let apart = req.kind == "agent" && !dir.is_empty() && req.tree != IN_PLACE && wants_trees(config, dir)
+    if apart && !in_git(dir) { return .Err(no_git(base_name(dir))) }
+    if dir.is_empty() {
+        if req.kind != "conductor" && req.project != 0 { return .Err("no such project") }
+        dir = if req.kind == "conductor" { std.path.join(d.home, "conductor") } else { std.sys.Env.var("HOME") ?? "/" }
+    }
+    let rows = std.num.clamp(req.rows, 2, 500)
+    let cols = std.num.clamp(req.cols, 2, 1000)
+    let conductor = DEFAULT_CONDUCTOR
+    for raw in config.lines() { if config_line(raw) is .Some((key, val)) && key == "conductor" { conductor = val } }
+    let Launch { prog, args, harness, program } = match command_for(req, agents, conductor, d.path) {
+        .Ok(l) => l
+        .Err(why) => return .Err(why)
+    }
+    // A disk that can't take the number should not cost the person a session.
+    let id = take_id(mut d) ?? d.next_id - 1
+    let name = session_name(req, agents, ss.view_linear())
+    if harness.reports == "hooks" {
+        let json = hooks_json(harness, std.sys.Process.self_path() ?? "orchex")
+        if !save_text(std.path.join(d.home, "${harness.name}-hooks.json"), json) { return .Err("could not write to ${d.home}") }
+    }
+    if apart {
+        // The shell that becomes the agent goes there first, so nothing here waits for a checkout.
+        let me = quoted(std.sys.Process.self_path() ?? "orchex")
+        args[1] = "d=$$($me enter ${quoted(dir)} ${quoted(name)} ${quoted(harness.name)} ${quoted(req.tree)}) || exit 1; cd \"$$d\" || exit 1; n=$$($me prepare \"$$d\"); [ -z \"$$ORCHEX_TASK\" ] || export ORCHEX_TASK=\"$$ORCHEX_TASK$$n\"; unset d n; ${args[1]}"
+    }
+    let info = SessionInfo { id, project: req.project, name, kind: req.kind.clone(), alive: true }
+    match open_pty(mut d, mut ss, info, dir, rows, cols, prog, args, req.task, harness.name) {
+        .Err(why) => return .Err(why)
+        .Ok(i) => {
+            ss[i].harness = harness.clone()
+            ss[i].owed = !req.task.is_empty()
+            ss[i].ours = !req.task.is_empty()
+            ss[i].ready = !harness.talks()
+            if harness.reports == "screen" { ss[i].look = std.perf.now_ns() + START_NS }
+            ss[i].unnamed = req.kind == "agent" && clean_title(req.title).is_empty()
+        }
+    }
+    if index_of(ss.view_linear(), id) is .Some(i) && !program.is_empty() && !harness.version.is_empty() {
+        ss[i].program = program.clone()
+        ss[i].stamp = stamp_of(program)
+        let known = read_or_empty(versions_path(d.home))
+        if config_value(known, "${harness.name}.program") == ss[i].stamp { ss[i].version = config_value(known, harness.name) }
+        // Asking takes a program as long as starting does, so only when the file is another one.
+        else { run_apart(["version", "$id", harness.name.clone(), program, ss[i].stamp.clone()]) }
+    }
+    .Ok(id)
+}
+
+/// Runs a program in a terminal of its own and adds it to the sessions, answering its place there.
+pub fn open_pty(mut d: Daemon, mut ss: Vec<Session>, move info: SessionInfo, dir: str, rows: u64, cols: u64, prog: str, args: Vec<str>, task: str, harness: str) -> Result<u64, str>
+    needs { pty.PtySys, std.os.Libc, std.sys.Poll }
+{
+    let id = info.id
+    let opts = pty.SpawnOptions {
+        cwd: dir.clone(),
+        env: .Overlay {
+            set: [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("ORCHEX_SESSION", "$id"),
+                ("ORCHEX_HOME", d.home.clone()), ("ORCHEX_ROLE", info.kind.clone()), ("ORCHEX_TASK", task.clone()), ("ORCHEX_HARNESS", harness.clone())],
+            // Set when Orchex itself was started from an agent; a new agent must not see them.
+            unset: ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "TMUX", "TMUX_PANE"],
+        },
+        size: pty.WinSize.new(rows.to_u16(), cols.to_u16()),
+    }
+    let opened: Result<pty.Pty, std.sys.IoError> = try pty.Pty.spawn(prog, args, opts)
+    match move opened {
+        .Err(e) => .Err("could not start $prog in $dir: $e")
+        .Ok(p) => {
+            let fd = p.wait_handle().as_raw_fd() ?? -1
+            let _ = try { std.os.fcntl_nonblocking(fd, true)?; true } catch { std.os.Errno { .. } => false }
+            let watched = try {
+                std.sys.Poll.register(mut d.poll, fd, std.sys.Token { raw: TOK_PTY | id.to_u64() }, std.sys.Interest.of(.Readable))?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            if !watched {
+                let _ = pty.Pty.kill_and_close(move p)
+                return .Err("could not watch the new session")
+            }
+            let term = vt.Terminal.new(rows, cols)
+            term.set_palette(d.theme.palette())
+            term.set_color_scheme(d.theme.scheme())
+            ss.push_linear(Session { info: move info, p: move p, fd, term: move term, tx: std.bytes.Bytes.new(),
+                harness: Harness {}, owed: false, ours: false, said: "", inbox: [], ready: true, unnamed: false,
+                look: 0, stirred: std.perf.now_ns(), calm: 0, began: false,
+                shown: "", program: "", stamp: "", version: "", tree: "", held: "", setting: false })
+            .Ok(ss.len_linear() - 1)
+        }
+    }
+}
+
+priv fn close_session(move s: Session) needs { pty.PtySys, std.os.Libc } {
+    let Session { info: _, p, fd: _, term: _, tx: _, harness: _, owed: _, ours: _, said: _, inbox: _, ready: _, unnamed: _, look: _, stirred: _, calm: _, began: _, shown: _, program: _, stamp: _, version: _, tree: _, held: _, setting: _ } = move s
+    let _ = pty.Pty.kill_and_close(move p)
+}
+
+priv fn remove_session(mut d: Daemon, mut ss: Vec<Session>, sid: u32) needs { std.sys.Process, std.sys.Fs, pty.PtySys, std.os.Libc, std.sys.Poll } {
+    if index_of(ss.view_linear(), sid) is .Some(i) {
+        if ss[i].owed { finish(mut d, mut ss, i, "The person closed this session.") }
+        else if ss[i].info.alive { commit_soon(ss[i]) }
+        let_go(mut d, mut ss, sid, if ss[i].tree.is_empty() { "" } else { "Its work is kept in worktree ${ss[i].tree}." })
+        if ss.try_remove(i) is .Some(s) {
+            if s.info.alive {
+                let _ = try { std.sys.Poll.deregister(mut d.poll, s.fd)?; true } catch { std.sys.IoError { .. } => false }
+            }
+            close_session(move s)
+        }
+        broadcast_state(mut d, ss.view_linear())
+    }
+}
+
+/// Feeds a session's new output to its screen and every client.
+priv fn pump(mut d: Daemon, mut ss: Vec<Session>, sid: u32) needs { std.sys.Process, pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Fs } {
+    let .Some(i) = index_of(ss.view_linear(), sid) else { return }
+    let got = std.bytes.Bytes.new()
+    let ended = false
+    while got.len() < 65536 {
+        let r: Io = try { .Moved(ss[i].p.read_some(mut got)?) } catch { e => io_of(e) }
+        match r {
+            .Moved(n) => if n == 0 { ended = true; break }
+            .Blocked => break
+            .Closed => { ended = true; break }
+        }
+    }
+    if got.len() > 0 {
+        ss[i].term.feed(got.view_of())
+        let evs: Vec<vt.Event> = []
+        ss[i].term.drain_events(mut evs)
+        // The daemon alone answers terminal queries; clients only draw.
+        for ev in evs {
+            if ev is .Reply(b) { ss[i].tx.push_bytes(b.view_of()) }
+            if ev is .Title(t) && ss[i].unnamed && ss[i].harness.titles { name_after(mut d, mut ss, i, title_topic(t, ss[i].harness)) }
+        }
+        pty_flush(mut ss[i])
+        if ss[i].harness.reports == "screen" {
+            look_by(mut ss[i], std.perf.now_ns() + LOOK_NS)
+        }
+        if ss[i].info.kind != "node" { broadcast(mut d, MSG_OUTPUT, sid, got.view_of()) }
+    }
+    if ended {
+        ss[i].info.alive = false
+        let fd = ss[i].fd
+        let _ = try { std.sys.Poll.deregister(mut d.poll, fd)?; true } catch { std.sys.IoError { .. } => false }
+        // A shell that ends leaves nothing to read; an agent's last screen may say why it stopped.
+        if ss[i].owed {
+            let last = last_lines(ss[i].term.format_plain(100), 15)
+            finish(mut d, mut ss, i, "The agent exited without finishing. Its last lines:\n$last")
+        } else { commit_soon(ss[i]) }
+        if ss[i].info.kind == "node" { node_over(mut d, mut ss, sid); return }
+        if ss[i].info.kind == "shell" { remove_session(mut d, mut ss, sid) } else { broadcast_state(mut d, ss.view_linear()) }
+    }
+}
+
+/// Sends to the extension running in session `sid`. False when there is none.
+priv fn push_to(mut d: Daemon, sid: u32, kind: u8, text: str) -> bool {
+    for c in mut d.clients {
+        if c.sid == sid && !c.gone { push_frame(mut c.tx, kind, sid, text); return true }
+    }
+    false
+}
+
+/// Tells the conductor there are reports, if it may see any.
+priv fn nudge(mut d: Daemon, ss: [Session]) {
+    let ready = false
+    for r in d.reports { if in_scope(d.scope, r.project) { ready = true } }
+    if !ready { return }
+    for s in ss { if s.info.kind == "conductor" { let _ = push_to(mut d, s.info.id, MSG_NUDGE, "") } }
+}
+
+priv fn add_report(mut d: Daemon, ss: [Session], i: u64, text: str) {
+    let name = "${project_name(d, ss[i].info.project)} / ${ss[i].info.name}"
+    d.reports.push(Report { sid: ss[i].info.id, project: ss[i].info.project, text: "[$name, session ${ss[i].info.id}] ${tail(text.trim(), 6000)}" })
+    nudge(mut d, ss)
+}
+
+/// Ends the run the conductor is waiting on and reports `text`.
+priv fn finish(mut d: Daemon, mut ss: Vec<Session>, i: u64, text: str) needs { std.sys.Process, std.sys.Fs } {
+    ss[i].owed = false
+    ss[i].said = ""
+    let all = if text.trim().is_empty() { "Finished without saying anything." } else { tail(text.trim(), 5500) }
+    if !ss[i].stamp.is_empty() && stamp_of(ss[i].program) != ss[i].stamp {
+        // Once is enough.
+        ss[i].stamp = ""
+        let was = if ss[i].version.is_empty() { "an older version" } else { ss[i].version.clone() }
+        all.push("\n\n(${ss[i].harness.title} was changed on this computer while this session was open. The session started with $was; a new one gets what is installed now.)")
+    }
+    if ss[i].tree.is_empty() { add_report(mut d, ss.view_linear(), i, all); return }
+    // An earlier one that still waits goes first.
+    let_go(mut d, mut ss, ss[i].info.id, "")
+    ss[i].held = all
+    d.holds.push((std.perf.now_ns() + 60_000_000_000, ss[i].info.id))
+    commit_soon(ss[i])
+}
+
+/// Has what is in the session's worktree committed, if it has one.
+priv fn commit_soon(s: Session) needs { std.sys.Process } { if !s.tree.is_empty() { run_apart(["seal", s.tree.clone(), "${s.info.id}"]) } }
+
+/// Passes on the report that waited for a commit, with what came of that.
+priv fn let_go(mut d: Daemon, mut ss: Vec<Session>, sid: u32, more: str) {
+    let k: u64 = 0
+    while k < d.holds.len() { if d.holds[k].1 == sid { let _ = d.holds.try_remove(k) } else { k += 1 } }
+    let .Some(i) = index_of(ss.view_linear(), sid) else { return }
+    if ss[i].held.is_empty() { return }
+    let text = if more.is_empty() { ss[i].held.clone() } else { "${ss[i].held}\n\n$more" }
+    ss[i].held = ""
+    add_report(mut d, ss.view_linear(), i, text)
+}
+
+priv fn project_name(d: Daemon, id: u32) -> str {
+    for p in d.projects { if p.id == id { return p.name.clone() } }
+    ""
+}
+
+priv fn set_status(mut d: Daemon, mut ss: Vec<Session>, i: u64, status: str) {
+    if ss[i].info.status != status {
+        ss[i].info.status = status.clone()
+        broadcast_state(mut d, ss.view_linear())
+    }
+}
+
+/// Names a session nobody named after `topic`.
+priv fn name_after(mut d: Daemon, mut ss: Vec<Session>, i: u64, topic: str) {
+    if topic.is_empty() || ss[i].info.name == topic { return }
+    let taken: Vec<str> = []
+    for s in ss.view_linear() { if s.info.project == ss[i].info.project && s.info.id != ss[i].info.id { taken.push(s.info.name.clone()) } }
+    let name = if taken.contains(topic) { free_name(topic, taken) } else { topic.clone() }
+    if ss[i].info.name != name {
+        ss[i].info.name = name
+        broadcast_state(mut d, ss.view_linear())
+    }
+}
+
+/// Hands over the messages that came while a session was starting.
+priv fn give_inbox(mut d: Daemon, mut ss: Vec<Session>, i: u64) needs { pty.PtySys, std.os.Libc } {
+    ss[i].ready = true
+    let all = ""
+    for text in ss[i].inbox {
+        if !all.is_empty() { all.push("\n\n") }
+        all.push(text)
+    }
+    ss[i].inbox.clear()
+    if !all.is_empty() { say_to(mut d, mut ss, i, all) }
+}
+
+/// Gives a session a message: through its extension where it has one, else typed for it.
+priv fn say_to(mut d: Daemon, mut ss: Vec<Session>, i: u64, text: str) needs { pty.PtySys, std.os.Libc } {
+    if !ss[i].ready || ss[i].setting { ss[i].inbox.push(text.clone()); return }
+    ss[i].began = false
+    ss[i].calm = 0
+    ss[i].stirred = std.perf.now_ns()
+    if ss[i].harness.reports == "extension" {
+        let _ = push_to(mut d, ss[i].info.id, MSG_DELIVER, text)
+        return
+    }
+    let b = ss[i].term.encode_paste(text)
+    ss[i].tx.push_bytes(b.view_of())
+    pty_flush(mut ss[i])
+    // Enter goes in after the app has taken the paste, or it can count as part of it.
+    d.enters.push((std.perf.now_ns() + ss[i].harness.enter * 1_000_000, ss[i].info.id))
+}
+
+/// The one project `asked` names, added to the list, or what to tell the conductor instead.
+priv fn resolve_project(mut d: Daemon, asked: str) -> Result<u32, str> needs { std.sys.Fs } {
+    match find_project(read_catalog(d.home, d.projects), asked) {
+        .Nothing => .Err("No project matches \"$asked\". Try find_projects with other words, or ask the person.")
+        .Many(list) => {
+            let names = ""
+            for k in list { names.push("\n- ${k.name}") }
+            .Err("Several projects match \"$asked\"; ask the person which:$names")
+        }
+        .One(k) => {
+            for p in d.projects { if p.dir == k.dir { return if in_scope(d.scope, p.id) { .Ok(p.id) } else { .Err(outside(d)) } } }
+            if d.scope != 0 { return .Err(outside(d)) }
+            let id = add_project(mut d.projects, mut d.next_id, k.dir)
+            save_projects(d)
+            .Ok(id)
+        }
+    }
+}
+
+priv fn outside(d: Daemon) -> str { "The person is focused on ${project_name(d, d.scope)}, so other projects are off limits until they switch to Auto." }
+
+priv fn dir_of(d: Daemon, id: u32) -> str {
+    for p in d.projects { if p.id == id { return p.dir.clone() } }
+    ""
+}
+
+/// A session the conductor may touch.
+priv fn reach(d: Daemon, ss: [Session], sid: u32) -> Result<u64, str> {
+    let .Some(i) = index_of(ss, sid) else { return .Err("There is no session $sid.") }
+    if ss[i].info.kind != "agent" { return .Err("Session $sid is not an agent.") }
+    if !in_scope(d.scope, ss[i].info.project) { return .Err(outside(d)) }
+    .Ok(i)
+}
+
+/// What any agent may say about itself.
+priv fn agent_call(mut d: Daemon, mut ss: Vec<Session>, i: u64, c: Call) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if c.op == "version" {
+        ss[i].version = c.text.clone()
+        return .Some("")
+    }
+    if c.op == "tree" {
+        ss[i].tree = c.text.clone()
+        return .Some("")
+    }
+    if c.op == "setup_on" || c.op == "setup_ask" {
+        ss[i].setting = true
+        set_status(mut d, mut ss, i, if c.op == "setup_on" { "working" } else { "waiting" })
+        if c.op == "setup_ask" && ss[i].ours { add_report(mut d, ss.view_linear(), i, "Needs the person: ${c.text}") }
+        return .Some("")
+    }
+    if c.op == "setup_off" {
+        // Its agent starts now, so what is timed from the start is timed from here.
+        ss[i].setting = false
+        set_status(mut d, mut ss, i, "")
+        if ss[i].harness.reports == "hooks" { d.checks.push((std.perf.now_ns() + 10_000_000_000, ss[i].info.id)) }
+        if ss[i].harness.reports == "screen" { ss[i].look = std.perf.now_ns() + START_NS; ss[i].stirred = std.perf.now_ns(); ss[i].calm = 0; ss[i].began = false }
+        if !ss[i].harness.talks() { d.starts.push((std.perf.now_ns() + START_NS, ss[i].info.id)) }
+        return .Some("")
+    }
+    if c.op == "tree_sealed" {
+        let_go(mut d, mut ss, ss[i].info.id, c.text)
+        return .Some("")
+    }
+    if c.op == "ready" {
+        // Claude Code says this a moment before its input box is up.
+        set_status(mut d, mut ss, i, "idle")
+        if !ss[i].ready { d.starts.push((std.perf.now_ns() + 1_500_000_000, ss[i].info.id)) }
+        return .Some("")
+    }
+    if c.op == "working" || c.op == "waiting" {
+        // The first thing asked is a fair name until the program has a better one.
+        if c.op == "working" && ss[i].unnamed && ss[i].info.status != "working" && !c.text.is_empty() {
+            let titles = ss[i].harness.titles
+            if !titles || ss[i].info.name.starts_with(ss[i].harness.name) { name_after(mut d, mut ss, i, clean_title(c.text)) }
+            if !titles { ss[i].unnamed = false }
+        }
+        set_status(mut d, mut ss, i, c.op)
+        if c.op == "waiting" && ss[i].owed { add_report(mut d, ss.view_linear(), i, "Needs the person: ${c.text}") }
+        return .Some("")
+    }
+    if c.op == "report" {
+        ss[i].said = c.text.clone()
+        return .Some("Reported.")
+    }
+    if c.op == "settled" {
+        settle(mut d, mut ss, i, c.text)
+        return .Some("")
+    }
+    .None
+}
+
+/// Session `i` is done with its turn and ended on `text`.
+priv fn settle(mut d: Daemon, mut ss: Vec<Session>, i: u64, text: str) needs { std.sys.Process, std.sys.Fs } {
+    if ss[i].owed {
+        let said = if ss[i].said.is_empty() { text.clone() } else { ss[i].said.clone() }
+        finish(mut d, mut ss, i, said)
+    } else { commit_soon(ss[i]) }
+    ss[i].said = ""
+    set_status(mut d, mut ss, i, "idle")
+}
+
+/// How soon after output a screen is read, how long a new program is left to draw it, how long it has
+/// to stay quiet to count as done, and how long nothing may change before saying it can't be told.
+priv const LOOK_NS: u64 = 250_000_000
+priv const START_NS: u64 = 1_500_000_000
+priv const CALM_NS: u64 = 1_500_000_000
+priv const UNSEEN_NS: u64 = 60_000_000_000
+
+priv fn look_by(mut s: Session, at: u64) { if s.look == 0 || at < s.look { s.look = at } }
+
+/// Reads the screen of a session that can't say what it is doing.
+priv fn look_at(mut d: Daemon, mut ss: Vec<Session>, i: u64) needs { std.sys.Process, pty.PtySys, std.os.Libc, std.sys.Fs } {
+    ss[i].look = 0
+    if !ss[i].info.alive || ss[i].setting { return }
+    let now = std.perf.now_ns()
+    let end = last_lines(ss[i].term.format_plain(60), 25)
+    // By what is shown, not by output: some print codes that change nothing every few seconds.
+    if end != ss[i].shown { ss[i].shown = end.clone(); ss[i].stirred = now }
+    let stuck = ss[i].stirred + UNSEEN_NS
+    match ss[i].harness.seen(end) {
+        .Asking => {
+            ss[i].calm = 0
+            if ss[i].info.status != "waiting" {
+                set_status(mut d, mut ss, i, "waiting")
+                if ss[i].owed { add_report(mut d, ss.view_linear(), i, "Needs the person. Its screen:\n${ss[i].harness.tidy(end)}") }
+            }
+        }
+        .Busy => {
+            ss[i].calm = 0
+            ss[i].began = true
+            set_status(mut d, mut ss, i, "working")
+        }
+        .Unclear => {
+            ss[i].calm = 0
+            if ss[i].info.status == "waiting" || ss[i].ready && !ss[i].owed { return }
+            if stuck > now { look_by(mut ss[i], stuck); return }
+            set_status(mut d, mut ss, i, "waiting")
+            if ss[i].owed { add_report(mut d, ss.view_linear(), i, "Orchex can't tell what it is doing, and nothing has changed for a minute. It may be asking something. Its screen:\n${ss[i].harness.tidy(end)}") }
+        }
+        .Quiet => {
+            if ss[i].calm == 0 { ss[i].calm = now }
+            let wait = if ss[i].began || !ss[i].owed { ss[i].calm + CALM_NS } else { stuck }
+            if !ss[i].ready {
+                if ss[i].calm + CALM_NS > now { look_by(mut ss[i], ss[i].calm + CALM_NS); return }
+                set_status(mut d, mut ss, i, if ss[i].owed { "working" } else { "idle" })
+                give_inbox(mut d, mut ss, i)
+                look_by(mut ss[i], std.perf.now_ns() + LOOK_NS)
+                return
+            }
+            if wait > now { look_by(mut ss[i], wait); return }
+            let text = ss[i].harness.answer(ss[i].term.format_plain(200))
+            if !ss[i].began && ss[i].owed { text = "Orchex never saw it working, and nothing has changed for a minute. Its screen:\n$text" }
+            settle(mut d, mut ss, i, text)
+        }
+    }
+}
+
+/// Where a session's work is, for the conductor.
+priv fn where_is(s: Session, trees: Vec<Tree>) -> str {
+    for t in trees { if t.id == s.tree { return "in its own worktree ${short_name(t)}, branch ${t.branch}${if t.merged.is_empty() { "" } else { ", merged into ${t.into}" }}" } }
+    "in the project folder itself"
+}
+
+/// What only the conductor may ask.
+priv fn conductor_call(mut d: Daemon, mut ss: Vec<Session>, c: Call) -> Result<str, str>
+    needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Poll, std.sys.Fs, std.sys.Process }
+{
+    if c.op == "scope" {
+        return .Ok(if d.scope == 0 { "The person is on Auto: any project." } else { "The person is focused on ${project_name(d, d.scope)}. Only that project can be used." })
+    }
+    if c.op == "take_reports" {
+        let out = ""
+        for r in take_reports(mut d.reports, d.scope) {
+            if !r.swarm.is_empty() { d.handed.push((-1, r.clone())) }
+            if !out.is_empty() { out.push("\n\n") }
+            out.push(r.text)
+        }
+        return .Ok(out)
+    }
+    if c.op == "list_sessions" {
+        let out = ""
+        let trees = all_trees(d.home)
+        for s in ss.view_linear() {
+            if s.info.kind == "agent" && in_scope(d.scope, s.info.project) {
+                out.push("${s.info.id}: ${project_name(d, s.info.project)} / ${s.info.name} (${s.harness.name}${if s.version.is_empty() { "" } else { " ${s.version}" }}), ${status_word(s.info)}, ${where_is(s, trees)}\n")
+            }
+        }
+        return .Ok(if out.is_empty() { "No agent sessions." } else { out })
+    }
+    if c.op == "find_projects" {
+        if d.scope != 0 { return .Ok("Only ${project_name(d, d.scope)} (in focus).") }
+        let known = read_catalog(d.home, d.projects)
+        let hits: Vec<Known> = if c.text.trim().is_empty() { known } else {
+            match find_project(known, c.text) { .One(k) => [k], .Many(m) => m, .Nothing => [] }
+        }
+        let out = ""
+        for k in 0..std.num.min(hits.len(), 30) { out.push("- ${hits[k].name}\n") }
+        if hits.len() > 30 { out.push("and ${hits.len() - 30} more\n") }
+        return .Ok(if out.is_empty() { "No project matches." } else { out })
+    }
+    if c.op == "start_agent" {
+        if c.text.trim().is_empty() { return .Err("The brief is empty.") }
+        if clean_title(c.title).is_empty() { return .Err("Give the session a title that says what it is for.") }
+        let p = match resolve_project(mut d, c.project) { .Ok(id) => id, .Err(why) => return .Err(why) }
+        let agents = load_agents(d.home, dir_of(d, p), d.path)
+        let asked = tuned_agent(if c.agent.is_empty() { agents.default } else { c.agent }, c.model, c.effort)
+        if agents.find(asked) is .Err(why) { return .Err("$why. Leave it out to use the default, or see list_agents.") }
+        let (agent, resume, _, tree) = match choose_past(d, p, agents, c) { .Ok(x) => x, .Err(why) => return .Err(why) }
+        let harness = agents.harness(agent)
+        let name = project_name(d, p)
+        let (placed, why) = match place(d, ss.view_linear(), p, tree) { .Ok(x) => x, .Err(w) => return .Err(w) }
+        let task = brief(name, if placed == IN_PLACE { c.text.clone() } else { "${c.text.trim()}\n\n$TREE_NOTE" }, read_or_empty(notes_path(d.home, dir_of(d, p))), harness.reports == "extension")
+        let (rows, cols) = main_size(ss.view_linear())
+        let id = match spawn(mut d, mut ss, SpawnReq { project: p, kind: "agent", rows, cols, agent, title: c.title.clone(), task, resume, tree: placed }) {
+            .Ok(n) => n
+            .Err(why) => return .Err(why)
+        }
+        let asks = will_ask(mut d, mut ss, id)
+        broadcast_state(mut d, ss.view_linear())
+        let how = if asks { asking(harness) }
+            else if harness.talks() { "Its report will arrive by itself." }
+            else { "${harness.name} can't report back; when the person asks, use read_session." }
+        return .Ok("Started session $id in $name. $how $why${if c.agent.is_empty() { " ${agents.passed_over()}" } else { "" }}".trim())
+    }
+    if c.op == "past_sessions" {
+        let p = match resolve_project(mut d, c.project) { .Ok(id) => id, .Err(why) => return .Err(why) }
+        let out = ""
+        let past = project_past(d.home, std.sys.Env.var("HOME") ?? "", dir_of(d, p))
+        let usual = load_agents(d.home, dir_of(d, p), d.path).harness("")
+        if usual.past.is_empty() && !usual.last.is_empty() { out.push("- the latest ${usual.title} conversation there, whatever it was about, id $LATEST\n") }
+        for mine in [true, false] {
+            for x in past { if (x.harness == usual.past) == mine { out.push("- ${x.title} (${x.harness}${if x.tree.is_empty() { "" } else { ", in worktree ${base_name(x.tree)}" }}), id ${x.id}\n") } }
+        }
+        return .Ok(if out.is_empty() { "No past conversations there." } else { "The person's usual agent first, newest first:\n$out" })
+    }
+    if c.op == "list_agents" { return .Ok(agent_list(d)) }
+    if c.op == "set_project_agent" {
+        let p = match resolve_project(mut d, c.project) { .Ok(id) => id, .Err(why) => return .Err(why) }
+        let dir = dir_of(d, p)
+        let agents = load_agents(d.home, dir, d.path)
+        let to = if c.agent.trim().is_empty() { NO_DEFAULT } else { c.agent.trim() }
+        if to != NO_DEFAULT {
+            if agents.find(to) is .Err(why) { return .Err("$why. See list_agents.") }
+            let gone = agents.gone(to, d.path)
+            if !gone.is_empty() { return .Err("$gone A project can't default to it until then.") }
+        }
+        let all: Vec<str> = []
+        for x in d.projects { all.push(x.dir.clone()) }
+        let path = std.path.join(d.home, "config")
+        if !save_text(path, set_config(read_or_empty(path), [(project_key(dir, all), to.clone())])) { return .Err("Could not save it.") }
+        return .Ok("New sessions in ${project_name(d, p)} run ${load_agents(d.home, dir, d.path).default} unless another is named.")
+    }
+    if c.op == "set_worktrees" {
+        let p = match resolve_project(mut d, c.project) { .Ok(id) => id, .Err(why) => return .Err(why) }
+        if c.text != "on" && c.text != "off" { return .Err("Say on or off.") }
+        let all: Vec<str> = []
+        for x in d.projects { all.push(x.dir.clone()) }
+        let path = std.path.join(d.home, "config")
+        if !save_text(path, set_config(read_or_empty(path), [(project_line(dir_of(d, p), all, "worktrees"), c.text.clone())])) { return .Err("Could not save it.") }
+        return .Ok(if c.text == "on" { "New sessions in ${project_name(d, p)} get their own worktree." } else { "New sessions in ${project_name(d, p)} share the project's folder, so only one at a time should change files." })
+    }
+    if c.op == "set_setup" {
+        let p = match resolve_project(mut d, c.project) { .Ok(id) => id, .Err(why) => return .Err(why) }
+        let cmd = c.text.trim().clone()
+        if cmd.is_empty() || cmd.contains("\n") { return .Err("Give one line: a command, or none.") }
+        let all: Vec<str> = []
+        for x in d.projects { all.push(x.dir.clone()) }
+        let path = std.path.join(d.home, "config")
+        if !save_text(path, set_config(read_or_empty(path), [(project_line(dir_of(d, p), all, "setup"), cmd.clone())])) { return .Err("Could not save it.") }
+        return .Ok(if cmd == "none" { "New worktrees of ${project_name(d, p)} are not set up." } else { "Each new worktree of ${project_name(d, p)} runs this once: $cmd" })
+    }
+    if c.op == "open_project" { return open_project(mut d, mut ss, c) }
+    if c.op == "new_project" {
+        if d.scope != 0 { return .Err(outside(d)) }
+        let name = c.project.trim().clone()
+        if !is_folder_name(name) { return .Err("Use letters, numbers, dots, dashes and underscores for the name.") }
+        let roots = code_roots(read_or_empty(std.path.join(d.home, "config")), std.sys.Env.var("HOME") ?? "")
+        if roots.len() == 0 { return .Err("No code folder is set. The person can add a line such as root = ~/code to ${d.home}/config.") }
+        let dir = std.path.join(roots[0], name)
+        let made = try { std.sys.Fs.create_dir_mode(dir, 0o755)?; true } catch { std.sys.IoError { .. } => false }
+        if !made { return .Err("Could not create $name; it may already exist.") }
+        // Sessions need a commit to start from.
+        let _ = git(dir, ["init", "-q"])
+        let _ = git(dir, ["commit", "-q", "--allow-empty", "-m", "Start"])
+        let _ = add_project(mut d.projects, mut d.next_id, dir)
+        save_projects(d)
+        broadcast_state(mut d, ss.view_linear())
+        return .Ok("Created $name.")
+    }
+    if c.op == "save_note" {
+        let p = match resolve_project(mut d, c.project) { .Ok(id) => id, .Err(why) => return .Err(why) }
+        let path = notes_path(d.home, dir_of(d, p))
+        let line = std.text.replace(c.text.trim().clone(), "\n", " ")
+        return if save_text(path, "${read_or_empty(path)}- $line\n") { .Ok("Saved.") } else { .Err("Could not save the note.") }
+    }
+    let i = match reach(d, ss.view_linear(), c.session) { .Ok(n) => n, .Err(why) => return .Err(why) }
+    if c.op == "show_session" {
+        show(mut d, c.session)
+        return .Ok("It is on the person's screen.")
+    }
+    if c.op == "read_session" { return .Ok(tail(last_lines(ss[i].term.format_plain(300), 80), 8000)) }
+    if c.op == "send_message" {
+        if !ss[i].info.alive { return .Err("Session ${c.session} has exited. Start a new one.") }
+        if c.text.trim().is_empty() { return .Err("The message is empty.") }
+        ss[i].owed = true
+        say_to(mut d, mut ss, i, c.text)
+        if ss[i].setting { return .Ok("Kept until its worktree is set up.") }
+        if !ss[i].ready && ss[i].info.status == "waiting" { return .Ok("Kept until it has started. ${asking(ss[i].harness)}") }
+        return .Ok("Sent. Its report will arrive by itself.")
+    }
+    if c.op == "stop_session" {
+        if !ss[i].ours { return .Err("The person started that session, so only they can close it.") }
+        ss[i].owed = false
+        remove_session(mut d, mut ss, c.session)
+        return .Ok("Stopped.")
+    }
+    .Err("Unknown request ${c.op}.")
+}
+
+/// What the conductor hears when a program can't start yet.
+priv fn asking(h: Harness) -> str {
+    let what = if h.trust.is_empty() { "asking the person something first, perhaps to sign in or to trust that folder" } else { "asking the person whether to trust that folder" }
+    "${h.title} is $what. Tell them to open the session from the list and answer; it goes on by itself after that."
+}
+
+/// Every agent for the conductor: what it runs, and whether that is there.
+priv fn agent_list(d: Daemon) -> str needs { std.sys.Env, std.sys.Fs } {
+    let agents = load_agents(d.home, "", d.path)
+    let out = ""
+    for a in agents.list {
+        let cmd = agents.command(a.name) ?? a.command
+        out.push("- ${a.name}: $cmd${if a.name == agents.default { " (the default)" } else { "" }}${if agents.missing.contains(a.name) { ", not installed" } else { "" }}\n")
+    }
+    for p in d.projects {
+        let here = load_agents(d.home, p.dir, d.path)
+        if here.own && in_scope(d.scope, p.id) { out.push("${p.name} uses ${here.default} by default.\n") }
+        if !here.skipped.is_empty() && in_scope(d.scope, p.id) { out.push("${p.name} should use ${here.skipped}, which is not installed, so it uses ${here.default}.\n") }
+    }
+    out
+}
+
+/// The id of whatever conversation was last, for harnesses whose list Orchex can't read.
+priv const LATEST: str = "latest"
+
+/// Whether new session `sid` will stop to ask about its folder. Marks it, and looks again later in
+/// case the guess is wrong.
+priv fn will_ask(mut d: Daemon, mut ss: Vec<Session>, sid: u32) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(i) = index_of(ss.view_linear(), sid) else { return false }
+    if ss[i].harness.reports != "hooks" { return false }
+    d.checks.push((std.perf.now_ns() + 10_000_000_000, sid))
+    let asks = ss[i].harness.trust == "claude" && !claude_trusts(std.sys.Env.var("HOME") ?? "", dir_of(d, ss[i].info.project))
+    if asks { ss[i].info.status = "waiting" }
+    asks
+}
+
+/// Puts session `sid` in the main pane of every open UI.
+priv fn show(mut d: Daemon, sid: u32) {
+    for c in mut d.clients { if c.ui { push_frame(mut c.tx, MSG_SPAWNED, sid, b"") } }
+}
+
+/// Which agent, and which arguments, go on with the past conversation `c` names, and whether that is
+/// a copy. Without one, the agent asked for and nothing more.
+priv fn choose_past(d: Daemon, p: u32, agents: Agents, c: Call) -> Result<(str, str, bool, str), str> needs { std.sys.Env, std.sys.Fs } {
+    let agent = tuned_agent(if c.agent.is_empty() && !(c.model.is_empty() && c.effort.is_empty()) { agents.default } else { c.agent }, c.model, c.effort)
+    if c.resume.is_empty() { return .Ok((agent, "", false, "")) }
+    if c.resume == LATEST {
+        let h = agents.harness(agent)
+        if h.last.is_empty() { return .Err("${h.title} can't do that. Use an id from past_sessions.") }
+        // It goes by folder, so it is the latest in the worktree that kind of agent last used.
+        let at = IN_PLACE
+        let used: u64 = 0
+        for t in all_trees(d.home) { if t.project == dir_of(d, p) && t.harness == h.name && t.gone.is_empty() && t.used >= used { at = t.id.clone(); used = t.used } }
+        return .Ok((agent, " ${h.last}", false, at))
+    }
+    let user = std.sys.Env.var("HOME") ?? ""
+    let found: Option<Past> = .None
+    for x in project_past(d.home, user, dir_of(d, p)) { if x.id == c.resume { found = .Some(x.clone()) } }
+    let .Some(past) = found else { return .Err("There is no past conversation ${c.resume} there. Use an id from past_sessions.") }
+    // It has to be the same program; the person's default if that is it, else the first that is.
+    if agents.harness(agent).past != past.harness {
+        agent = ""
+        if agents.harness("").past != past.harness {
+            for a in agents.list { if agent.is_empty() && agents.harness(a.name).past == past.harness { agent = a.name.clone() } }
+        }
+    }
+    let copy = past.harness == "claude" && claude_is_open(user, past.id)
+    .Ok((agent, agents.harness(agent).resume_args(past.id, copy), copy, if past.tree.is_empty() { IN_PLACE } else { past.tree.clone() }))
+}
+
+/// What an agent in a worktree is told.
+priv const TREE_NOTE: str = "You are in your own copy of the project: a git worktree, on a branch of its own. Change files only in it. Only edit the files: do not run git commit, merge, push or switch. Orchex commits what is there when you finish, and the person decides about merging. Files git ignores, such as .env and installed packages, are in it only if the project's setup command put them there."
+
+/// Where a session in project `p` works, given where the conversation it goes on with was: what to ask
+/// `spawn` for, and what to tell the conductor.
+priv fn place(d: Daemon, ss: [Session], p: u32, tree: str) -> Result<(str, str), str> needs { std.sys.Fs } {
+    let dir = dir_of(d, p)
+    let config = read_or_empty(std.path.join(d.home, "config"))
+    if tree == IN_PLACE { return .Ok((IN_PLACE, if wants_trees(config, dir) { "That conversation began in the project's own folder and can only go on there, so this session has no worktree." } else { "" })) }
+    if !wants_trees(config, dir) && tree.is_empty() { return .Ok((IN_PLACE, "It works in the project's own folder, as worktrees are off there.")) }
+    if !in_git(dir) { return .Err(no_git(base_name(dir))) }
+    if tree.is_empty() { return .Ok(("", "It works in its own worktree: the project's folder does not change until the person merges.")) }
+    for s in ss { if s.tree == tree && s.info.alive { return .Err("Session ${s.info.id} is open in the worktree of that conversation. Send it a message instead.") } }
+    for t in all_trees(d.home) {
+        if t.id == tree && !t.gone.is_empty() { return .Ok((tree.clone(), "The worktree of that conversation was ${t.gone}, so it has a new one in the same place, which starts from the project as it is now.")) }
+    }
+    .Ok((tree.clone(), "It is back in the worktree of that conversation."))
+}
+
+/// Starts a session with nothing to do yet, going on with a past conversation if asked. It stays in
+/// the background.
+priv fn open_project(mut d: Daemon, mut ss: Vec<Session>, c: Call) -> Result<str, str>
+    needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Poll, std.sys.Fs, std.sys.Process }
+{
+    if clean_title(c.title).is_empty() { return .Err("Give the session a title that says what it is for.") }
+    let p = match resolve_project(mut d, c.project) { .Ok(id) => id, .Err(why) => return .Err(why) }
+    let agents = load_agents(d.home, dir_of(d, p), d.path)
+    let (agent, resume, copy, tree) = match choose_past(d, p, agents, c) { .Ok(x) => x, .Err(why) => return .Err(why) }
+    let (rows, cols) = main_size(ss.view_linear())
+    let (placed, why) = match place(d, ss.view_linear(), p, tree) { .Ok(x) => x, .Err(w) => return .Err(w) }
+    let id = match spawn(mut d, mut ss, SpawnReq { project: p, kind: "agent", rows, cols, agent: agent.clone(), title: c.title.clone(), resume, tree: placed }) {
+        .Ok(n) => n
+        .Err(why) => return .Err(why)
+    }
+    if index_of(ss.view_linear(), id) is .Some(i) {
+        ss[i].ours = true
+        // Before there is work, any name is a guess; it takes a better one when work starts.
+        ss[i].unnamed = c.resume.is_empty()
+    }
+    let asks = will_ask(mut d, mut ss, id)
+    broadcast_state(mut d, ss.view_linear())
+    let how = if copy { " That conversation is also open elsewhere, so this is a copy of it. $why" } else { " $why" }
+    if asks { return .Ok("Session $id was started.$how ${asking(agents.harness(agent))}") }
+    .Ok("Session $id is running in the background, waiting for work.$how Use send_message to give it some. ${if c.agent.is_empty() { agents.passed_over() } else { "" }}".trim())
+}
+
+/// The size new agents start at: the conductor's, which is the pane they will be shown in.
+priv fn main_size(ss: [Session]) -> (u64, u64) {
+    for s in ss { if s.info.kind == "conductor" { return (s.term.rows(), s.term.cols()) } }
+    (40, 100)
+}
+
+/// What `orchex worktrees` and its like ask for.
+priv fn tree_call(mut d: Daemon, mut ss: Vec<Session>, c: Call) -> Result<str, str>
+    needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Poll, std.sys.Fs, std.sys.Process }
+{
+    if c.op == "tree_sessions" {
+        let out = ""
+        for s in ss.view_linear() {
+            if s.tree.is_empty() { continue }
+            // Not idle yet: its last work is being committed.
+            out.push("${s.tree}\t${s.info.id}\t${if !s.info.alive { "exited" } else if s.info.status.is_empty() { "open" } else if s.held.is_empty() { s.info.status.clone() } else { "working" }}\n")
+        }
+        return .Ok(out)
+    }
+    if c.op == "tree_close" {
+        for i in 0..ss.len_linear() {
+            if ss[i].tree != c.text { continue }
+            if ss[i].info.status == "working" && ss[i].info.alive { return .Err("session ${ss[i].info.id} started working there again") }
+            // What it leaves is kept by the one who asked.
+            ss[i].tree = ""
+            remove_session(mut d, mut ss, ss[i].info.id)
+            break
+        }
+        return .Ok("")
+    }
+    if c.op == "tree_resolve" {
+        for i in 0..ss.len_linear() {
+            if ss[i].tree == c.title && ss[i].info.alive {
+                ss[i].owed = true
+                say_to(mut d, mut ss, i, c.text)
+                return .Ok("Session ${ss[i].info.id} is sorting out the conflicts. Its report comes to the main chat.")
+            }
+        }
+        let .Some(t) = tree_named(d.home, c.title) else { return .Err("there is no worktree ${c.title}") }
+        let p = add_project(mut d.projects, mut d.next_id, t.project)
+        let agents = load_agents(d.home, t.project, d.path)
+        let agent = if agents.harness("").name == t.harness { "" } else { t.harness.clone() }
+        let last = agents.harness(agent).last
+        let (rows, cols) = main_size(ss.view_linear())
+        let task = brief(project_name(d, p), c.text, "", agents.harness(agent).reports == "extension")
+        let id = match spawn(mut d, mut ss, SpawnReq { project: p, kind: "agent", rows, cols, agent, title: t.title.clone(), task, resume: if last.is_empty() { "" } else { " $last" }, tree: t.id.clone() }) { .Ok(n) => n, .Err(why) => return .Err(why) }
+        broadcast_state(mut d, ss.view_linear())
+        return .Ok("Session $id is going on there to sort out the conflicts. Its report comes to the main chat.")
+    }
+    .Err("Unknown request ${c.op}.")
+}
+
+priv fn tree_named(home: str, id: str) -> Option<Tree> needs { std.sys.Fs } {
+    for t in all_trees(home) { if t.id == id { return .Some(t.clone()) } }
+    .None
+}
+
+priv fn answer(mut d: Daemon, mut ss: Vec<Session>, sid: u32, c: Call) -> Result<str, str>
+    needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Poll, std.sys.Fs, std.sys.Process }
+{
+    if sid == 0 && c.op.starts_with("tree_") { return tree_call(mut d, mut ss, c) }
+    if sid == 0 && c.op.starts_with("swarm_") { return swarm_call(mut d, mut ss, c) }
+    let .Some(i) = index_of(ss.view_linear(), sid) else { return .Err("There is no session $sid.") }
+    if ss[i].info.kind == "node" { return node_call(mut d, sid, c) }
+    if agent_call(mut d, mut ss, i, c) is .Some(said) { return .Ok(said) }
+    if ss[i].info.kind != "conductor" { return .Err("Only the main chat can do that.") }
+    conductor_call(mut d, mut ss, c)
+}
+
+priv fn wall_seconds() -> u64 needs { std.sys.Clock } { (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000_000).to_u64() }
+
+/// Looks for projects in a process of its own.
+priv fn scan_soon() needs { std.sys.Process } { run_apart(["scan"]) }
+
+/// Runs `orchex` with `args` apart from this process. The shell in between is gone at once, so the
+/// work belongs to the system and leaves nothing here to clean up.
+priv fn run_apart(args: Vec<str>) needs { std.sys.Process } {
+    let _ = try {
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "\"$$0\" \"$$@\" </dev/null >/dev/null 2>&1 &")
+        std.sys.arg(mut cmd, std.sys.Process.self_path()?)
+        for a in args { std.sys.arg(mut cmd, a) }
+        let _ = std.sys.Process.run_status(cmd)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Lets a child outlive this process.
+pub fn disown(move child: std.sys.IoChild) -> bool needs { std.sys.Process } {
+    match (move child).detach() {
+        .Ok(_) => true
+        .Err(e) => { let std.sys.IoDetachError { child: c, .. } = move e; let _ = (move c).abort(); false }
+    }
+}
+
+priv fn attach(mut d: Daemon, ss: [Session], ci: u64) {
+    let js = state_json(d, ss)
+    d.clients[ci].ui = true
+    push_frame(mut d.clients[ci].tx, MSG_STATE, 0, js)
+    for s in ss {
+        if s.info.kind == "node" { continue }
+        // The size first, so the client builds a screen the replay fits.
+        let head = std.bytes.Bytes.new()
+        head.push_u16_le(s.term.rows().to_u16())
+        head.push_u16_le(s.term.cols().to_u16())
+        head.push_str(replay_of(s.term))
+        push_frame(mut d.clients[ci].tx, MSG_REPLAY, s.info.id, head.view_of())
+    }
+}
+
+priv fn text_of(b: std.bytes.Bytes) -> str { b.to_str() ?? "" }
+
+/// Does what one client asked. `ci` is that client's place in the list.
+priv fn handle(mut d: Daemon, mut ss: Vec<Session>, ci: u64, f: Frame)
+    needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Poll, std.sys.Fs, std.sys.Process }
+{
+    if f.kind == MSG_INPUT {
+        if index_of(ss.view_linear(), f.sid) is .Some(i) {
+            if ss[i].info.alive { ss[i].tx.push_bytes(f.data.view_of()) }
+            pty_flush(mut ss[i])
+            // Whatever it was waiting on is being dealt with.
+            if ss[i].info.status == "waiting" { set_status(mut d, mut ss, i, "working") }
+        }
+    } else if f.kind == MSG_RESIZE {
+        if f.data.len() == 4 && index_of(ss.view_linear(), f.sid) is .Some(i) {
+            let rows = f.data.byte(0).to_u16() | (f.data.byte(1).to_u16() << 8)
+            let cols = f.data.byte(2).to_u16() | (f.data.byte(3).to_u16() << 8)
+            if rows >= 2 && cols >= 2 {
+                ss[i].term.resize(rows.to_u64(), cols.to_u64())
+                if ss[i].info.alive {
+                    let _ = try { ss[i].p.resize(pty.WinSize.new(rows, cols))?; true } catch { std.sys.IoError { .. } => false }
+                }
+            }
+        }
+    } else if f.kind == MSG_SPAWN {
+        let req: Option<SpawnReq> = try { .Some(std.json.decode<SpawnReq>(text_of(f.data))?) } catch { std.json.Bad { .. } => .None }
+        if req is .Some(r) {
+            match spawn(mut d, mut ss, r) {
+                .Ok(id) => {
+                    broadcast_state(mut d, ss.view_linear())
+                    push_frame(mut d.clients[ci].tx, MSG_SPAWNED, id, b"")
+                }
+                .Err(why) => push_frame(mut d.clients[ci].tx, MSG_ERROR, 0, why)
+            }
+        }
+    } else if f.kind == MSG_KILL {
+        remove_session(mut d, mut ss, f.sid)
+    } else if f.kind == MSG_ADD_PROJECT {
+        let asked = text_of(f.data)
+        if asked.starts_with("~") {
+            asked = std.text.concat(std.sys.Env.var("HOME") ?? "", asked[1..asked.len()])
+        }
+        let dir: Option<str> = try {
+            let real = std.sys.Fs.resolve(asked)?
+            let _ = std.sys.Fs.list(real)?
+            .Some(real)
+        } catch { std.sys.IoError { .. } => .None }
+        if dir is .Some(path) {
+            let _ = add_project(mut d.projects, mut d.next_id, path)
+            save_projects(d)
+            broadcast_state(mut d, ss.view_linear())
+        } else {
+            push_frame(mut d.clients[ci].tx, MSG_ERROR, 0, "not a directory: $asked")
+        }
+    } else if f.kind == MSG_THEME {
+        if theme_index(d.themes, text_of(f.data)) is .Some(i) {
+            d.theme = d.themes[i].clone()
+            for k in 0..ss.len_linear() {
+                ss[k].term.set_palette(d.theme.palette())
+                ss[k].term.set_color_scheme(d.theme.scheme())
+            }
+        }
+    } else if f.kind == MSG_OPEN {
+        d.open = f.sid
+    } else if f.kind == MSG_ATTACH {
+        attach(mut d, ss.view_linear(), ci)
+        scan_soon()
+    } else if f.kind == MSG_HELLO {
+        d.clients[ci].sid = f.sid
+        if index_of(ss.view_linear(), f.sid) is .Some(i) {
+            give_inbox(mut d, mut ss, i)
+            set_status(mut d, mut ss, i, if ss[i].owed { "working" } else { "idle" })
+        }
+        nudge(mut d, ss.view_linear())
+    } else if f.kind == MSG_CALL {
+        let call: Option<Call> = try { .Some(std.json.decode<Call>(text_of(f.data))?) } catch { std.json.Bad { .. } => .None }
+        let said: Result<str, str> = if call is .Some(c) { answer(mut d, mut ss, f.sid, c) } else { .Err("That request could not be read.") }
+        match said {
+            .Ok(text) => {
+                push_frame(mut d.clients[ci].tx, MSG_RESULT, 1, text)
+                let fd = d.clients[ci].fd
+                for h in mut d.handed { if h.0 < 0 { h.0 = fd } }
+            }
+            .Err(why) => push_frame(mut d.clients[ci].tx, MSG_RESULT, 0, why)
+        }
+    } else if f.kind == MSG_MESSAGE {
+        if index_of(ss.view_linear(), f.sid) is .Some(i) && ss[i].info.alive { say_to(mut d, mut ss, i, text_of(f.data)) }
+    } else if f.kind == MSG_SCOPE {
+        let dir = text_of(f.data)
+        if dir.is_empty() { d.scope = 0 } else if is_dir(dir) {
+            d.scope = add_project(mut d.projects, mut d.next_id, dir)
+            save_projects(d)
+        }
+        broadcast_state(mut d, ss.view_linear())
+        nudge(mut d, ss.view_linear())
+    } else if f.kind == MSG_SHUTDOWN {
+        d.stop = true
+    }
+}
+
+priv fn accept_client(mut d: Daemon, listener: std.os.Fd) needs { std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    let raw = try {
+        let c = std.sys.Unix.accept(listener)?
+        std.os.into_raw(move c)
+    } catch { std.sys.IoError { .. } => return }
+    let ok = try {
+        let c = std.os.from_raw(raw)
+        let set = try std.sys.Net.set_nonblocking(c, true)
+        let _ = std.os.into_raw(move c)
+        set?
+        std.sys.Poll.register(mut d.poll, raw, std.sys.Token { raw: TOK_CLIENT | raw.to_u64() }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { sock_close(raw); return }
+    let c = Client { fd: raw, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), gone: false, ui: false, sid: 0 }
+    d.clients.push(move c)
+}
+
+/// One pass: wait for something to happen, then deal with all of it.
+priv fn turn(mut d: Daemon, mut ss: Vec<Session>, listener: std.os.Fd, mut events: Vec<std.sys.PollEvent>)
+    needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Poll, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let waiting = false
+    for c in d.clients { if c.tx.len() > 0 { waiting = true } }
+    for s in ss.view_linear() { if s.info.alive && s.tx.len() > 0 { waiting = true } }
+    events.clear()
+    let nap: Option<u64> = if waiting { .Some(RETRY_NS) } else if d.enters.len() > 0 || d.starts.len() > 0 || d.checks.len() > 0 || d.holds.len() > 0 { .Some(20_000_000) } else { run_nap(d) }
+    for s in ss.view_linear() {
+        if s.look != 0 && s.info.alive {
+            let now = std.perf.now_ns()
+            let left = if s.look > now { s.look - now } else { 1_000_000 }
+            nap = .Some(std.num.min(nap ?? left, left))
+        }
+    }
+    let _ = std.sys.Poll.wait(mut d.poll, mut events, nap)?
+    d.wall = wall_seconds()
+    let k: u64 = 0
+    while k < d.enters.len() {
+        let (due, sid) = d.enters[k]
+        if due <= std.perf.now_ns() {
+            let _ = d.enters.try_remove(k)
+            if index_of(ss.view_linear(), sid) is .Some(i) { ss[i].tx.push_byte(13) }
+        } else { k += 1 }
+    }
+    k = 0
+    while k < d.starts.len() {
+        let (due, sid) = d.starts[k]
+        if due <= std.perf.now_ns() {
+            let _ = d.starts.try_remove(k)
+            if index_of(ss.view_linear(), sid) is .Some(i) { give_inbox(mut d, mut ss, i) }
+        } else { k += 1 }
+    }
+    k = 0
+    while k < d.checks.len() {
+        let (due, sid) = d.checks[k]
+        if due <= std.perf.now_ns() {
+            let _ = d.checks.try_remove(k)
+            // It is asking something first, such as whether to trust the folder.
+            if index_of(ss.view_linear(), sid) is .Some(i) && ss[i].info.alive && !ss[i].ready && !ss[i].setting && ss[i].info.status != "waiting" {
+                set_status(mut d, mut ss, i, "waiting")
+                if ss[i].ours { add_report(mut d, ss.view_linear(), i, "Needs the person: ${asking(ss[i].harness)}") }
+            }
+        } else { k += 1 }
+    }
+    k = 0
+    while k < d.holds.len() {
+        if d.holds[k].0 <= std.perf.now_ns() { let_go(mut d, mut ss, d.holds[k].1, "Its work could not be committed in time; see orchex worktrees."); k = 0 } else { k += 1 }
+    }
+    for i in 0..ss.len_linear() { if ss[i].look != 0 && ss[i].look <= std.perf.now_ns() { look_at(mut d, mut ss, i) } }
+    stop_late_runs(mut d, mut ss)
+    for ev in events {
+        let tok = ev.token.raw
+        if tok == TOK_LISTEN {
+            accept_client(mut d, listener)
+        } else if (tok & TOK_PTY) != 0 {
+            pump(mut d, mut ss, (tok & TOK_MASK).to_u32())
+        } else {
+            let fd = (tok & TOK_MASK).to_i32()
+            let at: Option<u64> = .None
+            for i in 0..d.clients.len() { if d.clients[i].fd == fd { at = .Some(i) } }
+            if at is .Some(i) {
+                if !sock_fill(fd, mut d.clients[i].rx) { d.clients[i].gone = true }
+                loop {
+                    let next: Option<Frame> = try { take_frame(mut d.clients[i].rx)? } catch {
+                        BadFrame { .. } => { d.clients[i].gone = true; .None }
+                    }
+                    if next is .Some(f) { handle(mut d, mut ss, i, f) } else { break }
+                }
+            }
+        }
+    }
+    advance(mut d, mut ss)
+    for i in 0..ss.len_linear() { pty_flush(mut ss[i]) }
+    let i: u64 = 0
+    while i < d.clients.len() {
+        if !d.clients[i].gone && !sock_flush(d.clients[i].fd, mut d.clients[i].tx) { d.clients[i].gone = true }
+        if d.clients[i].gone || d.clients[i].tx.len() > MAX_CLIENT_BACKLOG {
+            let fd = d.clients[i].fd
+            let _ = try { std.sys.Poll.deregister(mut d.poll, fd)?; true } catch { std.sys.IoError { .. } => false }
+            sock_close(fd)
+            let _ = d.clients.try_remove(i)
+        } else {
+            i += 1
+        }
+    }
+    settle_handed(mut d, ss.view_linear())
+}
+
+/// Runs until asked to stop. Fails only if it cannot start or its event queue breaks.
+pub fn serve(home: str)
+    needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Poll, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all(std.path.join(home, "conductor"))?
+    std.sys.Fs.make_dir_all(std.path.join(home, "notes"))?
+    let path = socket_path(home)
+    // A live daemon answers here; a file nobody answers on is left over from a crash.
+    let live = try {
+        let c = std.sys.Unix.connect(path)?
+        std.sys.Net.close_quiet(move c)
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if live { return }
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    let themes = all_themes()
+    let settings = parse_settings(read_or_empty(std.path.join(home, "config")))
+    let d = Daemon {
+        poll: std.sys.Poll.open()?,
+        clients: [], projects: [], next_id: std.num.max((std.text.parse_u64(read_or_empty(ids_path(home)).trim()) ?? 1).to_u32(), 1), home: home.clone(), path: std.sys.Env.var("PATH") ?? "",
+        theme: themes[theme_index(themes, settings.theme) ?? 0].clone(),
+        themes: move themes, stop: false, open: 0,
+        scope: 0, reports: [], enters: [], starts: [], checks: [], holds: [], swarms: [], runs: [], handed: [], sweeps: [], saving: [], wall: wall_seconds(),
+    }
+    for line in read_or_empty(std.path.join(home, "projects")).lines() {
+        if !line.is_empty() { let _ = add_project(mut d.projects, mut d.next_id, line) }
+    }
+    std.sys.write_text(std.path.join(home, "pi-extension.ts"), PI_EXTENSION)?
+    let listener = std.sys.Unix.listen_with_mode(path, 16, 0o600)?
+    let ss = Vec.new_linear<Session>()
+    let events: Vec<std.sys.PollEvent> = []
+    let result = try {
+        std.sys.Poll.register_fd(mut d.poll, listener.borrow(), std.sys.Token { raw: TOK_LISTEN }, std.sys.Interest.of(.Readable))?
+        recover(mut d)
+        while !d.stop { turn(mut d, mut ss, listener, mut events)? }
+    }
+    Vec.drain_with<Session>(move ss) { move s => close_session(move s) }
+    for c in d.clients { sock_close(c.fd) }
+    std.sys.Net.close_quiet(move listener)
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Poll.close(mut d.poll)?; true } catch { std.sys.IoError { .. } => false }
+    result?
+}

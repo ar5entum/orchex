@@ -1,0 +1,151 @@
+namespace orchex
+
+fn spec(key: str, base: str, read: Vec<str>) -> NodeSpec { NodeSpec { key: key.clone(), brief: "do $key", base: base.clone(), read: read.clone() } }
+
+/// left and right, then join, which starts from left and is shown right.
+fn three(budget: u64, slots: u64) -> Swarm {
+    Swarm.new("s1", Plan { name: "three", repo: "/r/demo", base: "c0", budget, cap: 100, minutes: 5, slots,
+        nodes: [spec("left", "", []), spec("right", "", []), spec("join", "left", ["right"])] })
+}
+
+fn start(mut s: Swarm, i: u64) { assert s.apply(s.start_event(i, 9)) }
+fn finish_node(mut s: Swarm, key: str, commit: str, micros: u64) {
+    let attempt = s.nodes[s.node_at(key) ?? 99].attempt
+    assert s.apply(Event { ev: "done", node: key.clone(), attempt, commit: commit.clone(), text: "did $key", micros })
+}
+fn starts(s: Swarm, runs: u64) -> str {
+    match s.next(runs, false) { .Start(i) => s.nodes[i].spec.key.clone(), .Wait => "wait", .End => "end", .Skip { node, why } => "skip ${s.nodes[node].spec.key}: $why" }
+}
+
+test "join waits for both, starts from left and is given right" {
+    let s = three(1000, 2)
+    assert starts(s, 0) == "left"
+    start(mut s, 0)
+    assert starts(s, 1) == "right"
+    start(mut s, 1)
+    assert starts(s, 2) == "wait"
+    finish_node(mut s, "left", "c1", 10)
+    assert starts(s, 1) == "wait"
+    finish_node(mut s, "right", "c2", 10)
+    assert starts(s, 0) == "join"
+    let e = s.start_event(2, 9)
+    assert e.commit == "c1"
+    assert e.given.len() == 2 && e.given[1].commit == "c2" && e.given[1].result == "did right"
+    assert s.apply(e)
+    finish_node(mut s, "join", "c3", 10)
+    assert starts(s, 0) == "end"
+    assert s.spent == 30
+}
+
+test "one slot runs one at a time, and so does a worktree being made" {
+    let s = three(1000, 1)
+    start(mut s, 0)
+    assert starts(s, 1) == "wait"
+    let t = three(1000, 2)
+    start(mut t, 0)
+    assert t.next(1, true) is .Wait
+    assert t.next(MAX_RUNS, false) is .Wait
+}
+
+test "nothing starts without budget for a full cap" {
+    assert starts(three(99, 2), 0).starts_with("skip left: the budget")
+    // A live run may still use its whole cap, so the second waits, then runs on what is left.
+    let s = three(150, 2)
+    start(mut s, 0)
+    assert starts(s, 1) == "wait"
+    finish_node(mut s, "left", "c1", 10)
+    assert starts(s, 0) == "right"
+}
+
+test "a failed node skips what needs it, and the report says why" {
+    let s = three(1000, 2)
+    start(mut s, 0)
+    start(mut s, 1)
+    finish_node(mut s, "left", "c1", 10)
+    assert s.apply(Event { ev: "failed", node: "right", attempt: 1, text: "its check failed" })
+    let .Skip { node, why } = s.next(0, false) else { assert false; return }
+    assert node == 2 && why.contains("right was failed: its check failed")
+    assert s.apply(Event { ev: "skipped", node: "join", text: why })
+    assert starts(s, 0) == "end"
+    assert s.summary().contains("join: skipped") && s.summary().contains("its check failed")
+}
+
+test "at_least lets a node go on without a failed read, but never without its base" {
+    let plan = three(1000, 2).plan
+    plan.nodes[2].at_least = 1
+    for lost in ["left", "right"] {
+        let s = Swarm.new("s1", plan)
+        start(mut s, 0)
+        start(mut s, 1)
+        finish_node(mut s, if lost == "left" { "right" } else { "left" }, "c", 1)
+        assert s.apply(Event { ev: "failed", node: lost.clone(), attempt: 1, text: "no" })
+        if lost == "left" { assert starts(s, 0).starts_with("skip join") } else {
+            assert starts(s, 0) == "join"
+            assert s.start_event(2, 9).failed == ["right"]
+        }
+    }
+}
+
+test "a cut run starts again as a new attempt and is charged its cap" {
+    let s = three(1000, 2)
+    start(mut s, 0)
+    assert s.apply(Event { ev: "cut", node: "left", attempt: 1, micros: 100 })
+    assert starts(s, 0) == "left" && s.spent == 100
+    start(mut s, 0)
+    assert s.nodes[0].attempt == 2
+    // The old attempt has no say any more.
+    assert !s.apply(Event { ev: "done", node: "left", attempt: 1, commit: "old" })
+    assert s.nodes[0].state is .Preparing
+}
+
+test "a cancelled swarm skips what has not started" {
+    let s = three(1000, 2)
+    start(mut s, 0)
+    assert s.apply(Event { ev: "cancelled" })
+    assert starts(s, 1).starts_with("skip right")
+}
+
+test "a log replays to the same swarm, and a torn last line is left out" {
+    let s = three(1000, 2)
+    let text = event_line(Event { ev: "created", plan: .Some(s.plan.clone()) })
+    let e = s.start_event(0, 4)
+    text.push(event_line(e))
+    let whole = text.len()
+    text.push("{\"ev\":\"done\",\"node\":\"le")
+    let log = read_log(text)
+    assert log.len == whole && !log.damaged && log.events.len() == 2
+    let .Some(back) = replay("s1", log) else { assert false; return }
+    assert back.plan == s.plan && back.nodes[0].state is .Preparing && back.nodes[0].session == 4 && back.nodes[0].base == "c0"
+}
+
+test "a log that does not add up is not run from" {
+    let made = event_line(Event { ev: "created", plan: .Some(three(1000, 2).plan) })
+    assert read_log("${made}nonsense\n").damaged
+    assert replay("s1", read_log("${made}nonsense\n")) is .None
+    assert replay("s1", read_log("$made${event_line(Event { ev: "done", node: "left", attempt: 1 })}")) is .None
+    assert replay("s1", read_log("")) is .None
+}
+
+test "plans that can't run are refused" {
+    let good = three(1000, 2).plan
+    assert plan_problem(good) == ""
+    let p = good.clone(); p.nodes[0].read = ["join"]
+    assert plan_problem(p).contains("not a node above it")
+    p = good.clone(); p.nodes[1].key = "left"
+    assert plan_problem(p).contains("Two nodes")
+    p = good.clone(); p.nodes[2].at_least = 3
+    assert plan_problem(p).contains("waits for only 2")
+    for bad in ["", "../x", "A", "a b", "-a", "a.lock"] { assert !is_node_key(bad) }
+    for bad in ["", "s", "s0", "s01", "s1/..", "x1"] { assert !is_swarm_id(bad) }
+    assert is_swarm_id("s12")
+}
+
+test "money reads as dollars" {
+    assert usd(0) == "0.00" && usd(4200) == "0.0042" && usd(1_500_000) == "1.50"
+    assert to_micros(0.05) == 50_000 && to_micros(-1.0) == 0
+}
+
+test "the brief says what is not in the worktree" {
+    let b = node_brief("n", "join", "combine", "c1", [Given { node: "left", commit: "c1" }, Given { node: "right", commit: "c2", result: "added mul" }], [])
+    assert b.contains("already starts from it") && b.contains("git show c2") && b.contains("added mul")
+}

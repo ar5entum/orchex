@@ -1,0 +1,31 @@
+namespace orchex
+
+test "frames survive arbitrary splits" {
+    let wire = std.bytes.Bytes.new()
+    push_frame(mut wire, MSG_INPUT, 7, b"hi")
+    push_frame(mut wire, MSG_OUTPUT, 70000, b"")
+    let rx = std.bytes.Bytes.new()
+    let got: Vec<str> = []
+    for i in 0..wire.len() {
+        rx.push_byte(wire.byte(i))
+        while take_frame(mut rx)? is .Some(f) {
+            got.push("${f.kind}/${f.sid}/${f.data.len()}")
+        }
+    }
+    assert got == ["1/7/2", "66/70000/0"]
+    assert rx.len() == 0
+}
+
+test "an impossible length is refused" {
+    let rx = std.bytes.Bytes.new()
+    rx.push_u32_le(1)
+    assert (try take_frame(mut rx)).is_err()
+}
+
+test "state round trips as JSON" {
+    let s = State {
+        projects: [ProjectInfo { id: 1, name: "a \"q\"", dir: "/x" }],
+        sessions: [SessionInfo { id: 2, project: 1, name: "n", kind: "agent", alive: true }],
+    }
+    assert std.json.decode<State>(std.json.encode(s))? == s
+}

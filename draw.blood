@@ -1,0 +1,293 @@
+/// Painting. Everything here writes cells into a `terminal.Grid`.
+namespace orchex
+
+priv fn ink(fg: u32, bg: u32) -> terminal.Style {
+    terminal.style_fg_bg(terminal.hex_color(fg), terminal.hex_color(bg))
+}
+
+priv fn bold(s: terminal.Style) -> terminal.Style {
+    terminal.style_full(s.fg, s.bg, terminal.attr_with(s.attr, terminal.ATTR_BOLD))
+}
+
+priv fn fill(mut g: terminal.Grid, r: Rect, s: terminal.Style) {
+    terminal.clear_rect(mut g, terminal.rect(r.x, r.y, r.w, r.h), s)
+}
+
+/// Text cut to `max` columns, control characters removed.
+priv fn put(mut g: terminal.Grid, x: u64, y: u64, max: u64, s: str, st: terminal.Style) -> u64 {
+    let clean = std.bytes.Bytes.new()
+    terminal.push_sanitized(mut clean, s, false)
+    terminal.put_str_clipped(mut g, x, y, max, (move clean).into_str_lossy(), st)
+}
+
+/// An app's colour as the theme shows it: default and the 16 ANSI slots follow the theme.
+priv fn cell_color(c: vt.Color, t: Theme, fallback: u32) -> terminal.Color {
+    match c {
+        .Default => terminal.hex_color(fallback),
+        .Indexed(i) => if i < 16 { terminal.hex_color(t.ansi(i)) } else { terminal.palette(i) },
+        .Rgb { r, g, b } => terminal.rgb(r, g, b),
+    }
+}
+
+priv fn cell_style(s: vt.Style, t: Theme) -> terminal.Style {
+    let fg = cell_color(s.fg(), t, t.fg)
+    let bg = cell_color(s.bg(), t, t.bg)
+    if s.has_attr(vt.ATTR_REVERSE) {
+        let keep = fg
+        fg = bg
+        bg = keep
+    }
+    let a = terminal.ATTR_NONE
+    if s.has_attr(vt.ATTR_BOLD) { a = terminal.attr_with(a, terminal.ATTR_BOLD) }
+    if s.has_attr(vt.ATTR_DIM) { a = terminal.attr_with(a, terminal.ATTR_DIM) }
+    if s.has_attr(vt.ATTR_ITALIC) { a = terminal.attr_with(a, terminal.ATTR_ITALIC) }
+    if s.has_attr(vt.ATTR_STRIKE) { a = terminal.attr_with(a, terminal.ATTR_STRIKE) }
+    if !(s.underline() is .None) { a = terminal.attr_with(a, terminal.ATTR_UNDERLINE) }
+    if s.has_attr(vt.ATTR_HIDDEN) { fg = bg }
+    terminal.style_full(fg, bg, a)
+}
+
+/// Copies an embedded terminal's visible screen into `r`.
+pub fn draw_screen(mut g: terminal.Grid, r: Rect, term: vt.Terminal, t: Theme) {
+    fill(mut g, r, ink(t.fg, t.bg))
+    let rows = std.num.min(r.h, term.rows())
+    let cols = std.num.min(r.w, term.cols())
+    for y in 0..rows {
+        for x in 0..cols {
+            let c = term.cell(y, x)
+            if c.is_empty() && c.style_id() == 0 { continue }
+            let st = cell_style(term.style_at(y, x), t)
+            match c.width() {
+                .WideTail | .WideHead => continue
+                _ => {}
+            }
+            match c.content() {
+                .Scalar(cp) => terminal.put_grapheme(mut g, r.x + x, r.y + y, std.text.from_scalar(cp), st)
+                .Grapheme(_) => terminal.put_grapheme(mut g, r.x + x, r.y + y, term.grapheme_at(y, x), st)
+                _ => terminal.put_grapheme(mut g, r.x + x, r.y + y, " ", st)
+            }
+        }
+    }
+}
+
+/// The line above a pane. The focused pane's is in the accent colour.
+pub fn draw_title(mut g: terminal.Grid, r: Rect, text: str, focused: bool, t: Theme) {
+    // A pane on the top row has no title; the bottom line names it.
+    if r.w == 0 || r.y == 0 { return }
+    let bar = Rect { x: r.x, y: r.y - 1, w: r.w, h: 1 }
+    let st = if focused { bold(ink(t.accent, t.status_bg)) } else { ink(t.muted, t.status_bg) }
+    fill(mut g, bar, st)
+    let _ = put(mut g, r.x + 1, r.y - 1, std.num.max(r.w, 2) - 2, text, st)
+}
+
+pub fn draw_divider(mut g: terminal.Grid, x: u64, rows: u64, hot: bool, t: Theme) {
+    terminal.vline(mut g, x, 0, rows, .Single, ink(if hot { t.accent } else { t.line }, t.bg))
+}
+
+priv fn dot(m: Mood, t: Theme) -> (str, u32) {
+    match m {
+        .Working => ("●", t.green),
+        .Idle => ("○", t.muted),
+        .NeedsYou => ("◆", t.yellow),
+        .Exited => ("✕", t.red),
+    }
+}
+
+/// One line of the sidebar.
+pub struct SideLine {
+    pub text: str,
+    pub heading: bool,
+    pub mood: Mood,
+    pub open: bool,
+}
+
+/// The name above the sidebar's list, in the theme's accent.
+pub fn draw_brand(mut g: terminal.Grid, r: Rect, t: Theme) {
+    if r.h == 0 { return }
+    fill(mut g, r, ink(t.fg, t.bg_dark))
+    for i in 0..BRAND.len() { let _ = put(mut g, r.x + 2, r.y + 1 + i, BRAND_W, BRAND[i], ink(t.accent, t.bg_dark)) }
+}
+
+pub fn draw_side(mut g: terminal.Grid, r: Rect, lines: Vec<SideLine>, sel: u64, focused: bool, t: Theme) {
+    fill(mut g, r, ink(t.fg, t.bg_dark))
+    if r.h == 0 || r.w < 6 { return }
+    let top = if sel >= r.h { sel + 1 - r.h } else { 0 }
+    for i in top..std.num.min(lines.len(), top + r.h) {
+        let y = r.y + i - top
+        let here = i == sel
+        let bg = if here { if focused { t.surface } else { t.bg_alt } } else { t.bg_dark }
+        fill(mut g, Rect { x: r.x, y, w: r.w, h: 1 }, ink(t.fg, bg))
+        if here && focused { let _ = put(mut g, r.x, y, 1, "▎", ink(t.accent, bg)) }
+        if lines[i].heading {
+            let _ = put(mut g, r.x + 1, y, r.w - 2, lines[i].text, bold(ink(t.blue, bg)))
+        } else {
+            let (mark, color) = dot(lines[i].mood, t)
+            let _ = put(mut g, r.x + 2, y, 2, mark, ink(color, bg))
+            let st = if lines[i].open { bold(ink(t.accent, bg)) } else { ink(t.fg, bg) }
+            let _ = put(mut g, r.x + 4, y, r.w - 5, lines[i].text, st)
+        }
+    }
+}
+
+/// The bottom line: a mode tag, then text, then a hint on the right.
+pub fn draw_status(mut g: terminal.Grid, cols: u64, y: u64, tag: str, hot: bool, text: str, hint: str, t: Theme) {
+    let base = ink(t.fg, t.status_bg)
+    fill(mut g, Rect { x: 0, y, w: cols, h: 1 }, base)
+    let tag_bg = if hot { t.yellow } else { t.accent }
+    let on_tag = if t.dark && hot { t.bg_dark } else if t.dark { t.fg } else { t.bg }
+    let w = put(mut g, 0, y, cols, " $tag ", bold(ink(on_tag, tag_bg)))
+    let hw = std.text.str_width(hint)
+    let room = if cols > w + 2 { cols - w - 2 } else { 0 }
+    let used = put(mut g, w + 1, y, room, text, base)
+    if room > used + hw + 2 { let _ = put(mut g, cols - hw - 1, y, hw, hint, ink(t.muted, t.status_bg)) }
+}
+
+/// `draw_status` for a window with no room to spare: the hint is always there, and the text is cut to
+/// leave it its place.
+pub fn draw_small_status(mut g: terminal.Grid, cols: u64, y: u64, tag: str, text: str, hint: str, t: Theme) {
+    let used = std.text.str_width(tag) + std.text.str_width(hint) + 7
+    draw_status(mut g, cols, y, tag, false, cut(text, if cols > used { cols - used } else { 0 }, false), hint, t)
+}
+
+/// The bottom line grown upwards, up to `most` rows, for text that is too long for one. Text being
+/// typed breaks anywhere and shows its end. Answers how many rows it took.
+pub fn draw_bar(mut g: terminal.Grid, cols: u64, y: u64, most: u64, tag: str, hot: bool, text: str, typing: bool, t: Theme) -> u64 {
+    // The tag with its spaces, the gap after it, and the column `draw_status` keeps free at the end.
+    let w = std.text.str_width(tag) + 4
+    if w + std.text.str_width(text) <= cols || cols < w + 4 { draw_status(mut g, cols, y, tag, hot, text, "", t); return 1 }
+    // The first row is shorter, by the tag.
+    let first = wrap(text, cols - w, typing)[0]
+    let rows: Vec<str> = [first.clone()]
+    let rest = text[first.len()..text.len()].clone()
+    for piece in wrap(if typing { rest } else { rest.trim_start() }, cols - 2, typing) { rows.push(piece.clone()) }
+    let n = std.num.min(rows.len(), most)
+    let skip = if typing { rows.len() - n } else { 0 }
+    let top = y + 1 - n
+    for i in 0..n {
+        if i + skip == 0 { draw_status(mut g, cols, top, tag, hot, rows[0], "", t); continue }
+        fill(mut g, Rect { x: 0, y: top + i, w: cols, h: 1 }, ink(t.fg, t.status_bg))
+        let _ = put(mut g, 1, top + i, cols - 1, rows[i + skip], ink(t.fg, t.status_bg))
+    }
+    n
+}
+
+/// What a pane scrolled back by `offset` lines says on its last row, and how far in from its left
+/// edge. Without it the pane looks as if its program had stopped.
+pub fn newer_label(w: u64, offset: u64, small: bool) -> Option<(u64, str)> {
+    if offset == 0 { return .None }
+    let text = " ↓ $offset newer line${if offset == 1 { "" } else { "s" }}${if small { " · ::bottom" } else { "" }} "
+    if std.text.str_width(text) > w { text = " ↓ $offset " }
+    let n = std.text.str_width(text)
+    if n > w { .None } else { .Some(((w - n) / 2, text)) }
+}
+
+pub fn draw_newer(mut g: terminal.Grid, r: Rect, offset: u64, small: bool, t: Theme) {
+    if r.h == 0 { return }
+    let .Some((at, text)) = newer_label(r.w, offset, small) else { return }
+    let _ = put(mut g, r.x + at, r.y + r.h - 1, r.w - at, text, bold(ink(t.accent, t.bg_alt)))
+}
+
+/// The commands that fit what is typed, on the rows above `bottom`: a line each when there are few,
+/// else just the words. The first is the one enter runs.
+pub fn draw_commands(mut g: terminal.Grid, cols: u64, bottom: u64, hits: Vec<(str, str)>, t: Theme) {
+    if hits.len() == 0 || bottom == 0 { return }
+    let base = ink(t.fg, t.bg_alt)
+    if hits.len() <= std.num.min(8, bottom) {
+        for i in 0..hits.len() {
+            let y = bottom - hits.len() + i
+            fill(mut g, Rect { x: 0, y, w: cols, h: 1 }, base)
+            let _ = put(mut g, 1, y, 8, hits[i].0, if i == 0 { bold(ink(t.accent, t.bg_alt)) } else { base })
+            if cols > 12 { let _ = put(mut g, 9, y, cols - 10, cut(hits[i].1, cols - 10, false), ink(t.muted, t.bg_alt)) }
+        }
+        return
+    }
+    let each: u64 = 8
+    let across = std.num.max((cols - 1) / each, 1)
+    let rows = std.num.min((hits.len() + across - 1) / across, bottom)
+    fill(mut g, Rect { x: 0, y: bottom - rows, w: cols, h: rows }, base)
+    for i in 0..std.num.min(hits.len(), rows * across) {
+        let _ = put(mut g, 1 + i % across * each, bottom - rows + i / across, each - 1, hits[i].0, if i == 0 { bold(ink(t.accent, t.bg_alt)) } else { base })
+    }
+}
+
+/// A page of plain text from the left edge, so selecting lines picks up nothing else.
+pub fn draw_page(mut g: terminal.Grid, r: Rect, p: Page, t: Theme) {
+    fill(mut g, r, ink(t.fg, t.bg))
+    for i in 0..r.h {
+        let at = p.top + i
+        if at >= p.lines.len() { break }
+        let head = p.lines[at].starts_with("── ")
+        let _ = put(mut g, r.x, r.y + i, r.w, p.lines[at], if head { bold(ink(t.accent, t.bg)) } else { ink(t.fg, t.bg) })
+    }
+}
+
+/// A border around `r` with a title in its top edge and a hint in its bottom one.
+pub fn draw_frame(mut g: terminal.Grid, r: Rect, title: str, hint: str, bg: u32, t: Theme) {
+    if r.w < 4 || r.h < 3 { return }
+    fill(mut g, r, ink(t.fg, bg))
+    terminal.draw_box(mut g, terminal.rect(r.x, r.y, r.w, r.h), .Rounded, ink(t.accent, bg))
+    let _ = put(mut g, r.x + 2, r.y, r.w - 4, " $title ", bold(ink(t.accent, bg)))
+    let n = std.text.str_width(hint) + 2
+    if !hint.is_empty() && n + 4 <= r.w { let _ = put(mut g, r.x + r.w - 2 - n, r.y + r.h - 1, n, " $hint ", ink(t.muted, bg)) }
+}
+
+/// A box in the middle of the window; answers the space inside it.
+pub fn draw_box(mut g: terminal.Grid, cols: u64, rows: u64, w: u64, h: u64, title: str, t: Theme) -> Rect {
+    let bw = std.num.min(w, cols)
+    let bh = std.num.min(h, rows)
+    let r = Rect { x: (cols - bw) / 2, y: (rows - bh) / 2, w: bw, h: bh }
+    if bw < 4 || bh < 3 { return Rect {} }
+    draw_frame(mut g, r, title, "", t.bg_alt, t)
+    Rect { x: r.x + 2, y: r.y + 1, w: bw - 4, h: bh - 2 }
+}
+
+/// The theme picker: a filter line, then names with a swatch of each theme's colours.
+pub fn draw_picker(mut g: terminal.Grid, cols: u64, rows: u64, themes: Vec<Theme>, hits: Vec<u64>, sel: u64, query: str, t: Theme) {
+    let r = draw_box(mut g, cols, rows, 46, 22, "themes", t)
+    if r.h < 2 { return }
+    let n = put(mut g, r.x, r.y, r.w, "> $query", ink(t.fg, t.bg_alt))
+    if n < r.w { let _ = put(mut g, r.x + n, r.y, 1, "▏", ink(t.accent, t.bg_alt)) }
+    let room = r.h - 1
+    let top = if sel >= room { sel + 1 - room } else { 0 }
+    for i in top..std.num.min(hits.len(), top + room) {
+        let y = r.y + 1 + i - top
+        let bg = if i == sel { t.surface } else { t.bg_alt }
+        fill(mut g, Rect { x: r.x, y, w: r.w, h: 1 }, ink(t.fg, bg))
+        let name = themes[hits[i]].name.clone()
+        let _ = put(mut g, r.x + 1, y, r.w - 14, name, if i == sel { bold(ink(t.accent, bg)) } else { ink(t.fg, bg) })
+        let sw = [themes[hits[i]].bg, themes[hits[i]].accent, themes[hits[i]].red, themes[hits[i]].green, themes[hits[i]].blue]
+        for k in 0..5u64 { let _ = put(mut g, r.x + r.w - 11 + k * 2, y, 2, "██", ink(sw[k], bg)) }
+    }
+}
+
+/// A list to filter and choose from: a name, and what it stands for. `marked` has a star.
+pub fn draw_list(mut g: terminal.Grid, cols: u64, rows: u64, title: str, lines: Vec<(str, str)>, marked: str, sel: u64, query: str, t: Theme) {
+    let r = draw_box(mut g, cols, rows, 78, 20, title, t)
+    if r.h < 2 || r.w < 24 { return }
+    let _ = put(mut g, r.x, r.y, r.w, "> $query▏", ink(t.fg, t.bg_alt))
+    let room = r.h - 1
+    let top = if sel >= room { sel + 1 - room } else { 0 }
+    for i in top..std.num.min(lines.len(), top + room) {
+        let y = r.y + 1 + i - top
+        let bg = if i == sel { t.surface } else { t.bg_alt }
+        fill(mut g, Rect { x: r.x, y, w: r.w, h: 1 }, ink(t.fg, bg))
+        if lines[i].0 == marked { let _ = put(mut g, r.x, y, 1, "*", ink(t.accent, bg)) }
+        let st = if i == sel { bold(ink(t.accent, bg)) } else { ink(t.fg, bg) }
+        if r.w > 58 {
+            let _ = put(mut g, r.x + 2, y, 26, lines[i].0, st)
+            let _ = put(mut g, r.x + 29, y, r.w - 29, lines[i].1, ink(t.muted, bg))
+        } else {
+            // The end of a folder tells two of the same name apart; its start is much the same for all.
+            let n = put(mut g, r.x + 2, y, r.w - 2, cut(lines[i].0, r.w - 2, false), st) + 4
+            if r.w > n + 6 { let _ = put(mut g, r.x + n, y, r.w - n, cut(lines[i].1, r.w - n, true), ink(t.muted, bg)) }
+        }
+    }
+}
+
+pub fn draw_help(mut g: terminal.Grid, cols: u64, rows: u64, lines: Vec<(str, str)>, t: Theme) {
+    let r = draw_box(mut g, cols, rows, 62, lines.len() + 4, "keys (after ctrl+b)", t)
+    for i in 0..std.num.min(lines.len(), if r.h > 1 { r.h - 1 } else { 0 }) {
+        let _ = put(mut g, r.x, r.y + 1 + i, 14, lines[i].0, bold(ink(t.accent, t.bg_alt)))
+        let _ = put(mut g, r.x + 15, r.y + 1 + i, r.w - 15, lines[i].1, ink(t.fg, t.bg_alt))
+    }
+}

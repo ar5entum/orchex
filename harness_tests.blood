@@ -1,0 +1,108 @@
+namespace orchex
+
+priv fn entry(name: str) -> Harness {
+    for h in read_harnesses("").list { if h.name == name { return h.clone() } }
+    Harness {}
+}
+
+test "the lines that started Claude and Pi before there was a registry have not changed" {
+    let claude = entry("claude")
+    assert claude.line("claude", "", false, false) == "exec claude --settings \"$$ORCHEX_HOME/claude-hooks.json\""
+    assert claude.line("claude --model opus", "", false, true) == "exec claude --model opus --settings \"$$ORCHEX_HOME/claude-hooks.json\" \"$$ORCHEX_TASK\""
+    assert claude.line("claude", claude.resume_args("a1", false), false, true) == "exec claude --settings \"$$ORCHEX_HOME/claude-hooks.json\" --resume a1 \"$$ORCHEX_TASK\""
+    assert claude.line("claude", claude.resume_args("a1", true), false, false) == "exec claude --settings \"$$ORCHEX_HOME/claude-hooks.json\" --resume a1 --fork-session"
+    let pi = entry("pi")
+    assert pi.line("pi", "", false, true) == "exec pi -e \"$$ORCHEX_HOME/pi-extension.ts\" \"$$ORCHEX_TASK\""
+    assert pi.line("pi", pi.resume_args("a1", true), false, false) == "exec pi -e \"$$ORCHEX_HOME/pi-extension.ts\" --session a1"
+    assert pi.line("pi", "", true, false) == "exec pi -e \"$$ORCHEX_HOME/pi-extension.ts\" --no-builtin-tools --session-id orchex-conductor"
+}
+
+test "Claude's hooks file has not changed" {
+    let one = "[{\"hooks\":[{\"type\":\"command\",\"command\":\"'/x/orchex' hook\"}]}]"
+    let some = "[{\"matcher\":\"permission_prompt|agent_needs_input|elicitation_dialog\",\"hooks\":[{\"type\":\"command\",\"command\":\"'/x/orchex' hook\"}]}]"
+    assert hooks_json(entry("claude"), "/x/orchex") == "{\"hooks\":{\"SessionStart\":$one,\"UserPromptSubmit\":$one,\"Stop\":$one,\"Notification\":$some}}\n"
+    let odd = std.json.decode<std.json.Value>(hooks_json(entry("gemini"), "/a b/it's \"x\"/orchex"))?
+    assert odd.get("hooks")?.get("AfterAgent")? is .List { .. }
+}
+
+test "every built-in entry is whole" {
+    let r = read_harnesses("")
+    assert r.problems == []
+    let names: Vec<str> = []
+    for h in r.list {
+        names.push(h.name.clone())
+        assert !h.title.is_empty() && !h.command.is_empty() && !h.smoke.is_empty() && !h.install.is_empty()
+        assert !h.resume.is_empty() && !h.last.is_empty() && h.prompt.contains("$$ORCHEX_TASK")
+        assert harness_for(r.list, "env A=1 /some/where/${h.command} --x").name == h.name
+    }
+    assert names == ["claude", "pi", "codex", "gemini", "antigravity", "opencode"]
+}
+
+test "a seventh harness is a few lines in a file" {
+    let r = read_harnesses("# mine\n[aider]\ncommand = aider --no-auto-commits\nprompt = --message \"$$ORCHEX_TASK\"\nmodel = --model $$MODEL\nreports = screen\nbusy = Thinking | Waiting for\n")
+    assert r.problems == [] && r.list.len() == 7
+    let a = parse_agents("project.app.agent = aider:gpt\n", r.list, "/x/app")
+    let cmd = a.command("") ?? ""
+    let h = a.harness("")
+    assert h.name == "aider" && h.title == "aider" && h.talks()
+    assert h.line(cmd, "", false, true) == "exec aider --no-auto-commits --model 'gpt' --message \"$$ORCHEX_TASK\""
+    assert h.seen("  Waiting\n   for the model") is .Busy
+}
+
+test "the person's file changes only the keys it gives, and a broken entry does no harm" {
+    let r = read_harnesses("[codex]\ncommand = /Applications/ChatGPT.app/Contents/Resources/codex\n[claude]\nreports = telepathy\n[new]\ncommand =\n[pi]\nbuzy = x\nnonsense\n")
+    assert harness_for(r.list, "codex").command.starts_with("/Applications") && harness_for(r.list, "codex").busy.len() == 1
+    assert harness_for(r.list, "claude") == entry("claude") && harness_for(r.list, "pi") == entry("pi")
+    assert r.list.len() == 6 && r.problems.len() == 4
+    assert r.problems[0].contains("line 8") && r.problems[0].contains("buzy")
+    assert parse_agents("", r.list, "").command("codex") == .Some("/Applications/ChatGPT.app/Contents/Resources/codex")
+}
+
+test "a program nobody described still starts with its task, and can't report" {
+    let h = harness_for(read_harnesses("").list, "env K=v sometool --fast")
+    assert h.name == "sometool" && !h.talks()
+    assert h.line("env K=v sometool --fast", "", false, true) == "exec env K=v sometool --fast \"$$ORCHEX_TASK\""
+}
+
+test "a harness's environment goes in front" {
+    let gone = entry("codex")
+    provide { std.sys.SystemFs } { assert gone.missing("codex", "/nowhere").contains("To install it: curl -fsSL https://chatgpt.com/codex/install.sh | sh") }
+    let h = entry("gemini")
+    assert h.line(h.command, "", false, true) == "exec env GEMINI_CLI_SYSTEM_DEFAULTS_PATH=\"$$ORCHEX_HOME/gemini-hooks.json\" gemini --prompt-interactive \"$$ORCHEX_TASK\""
+}
+
+priv fn call_for(name: str, json: str) -> Call { hook_call(entry(name), std.json.decode<std.json.Value>(json) ?? std.json.Value.Null) }
+
+test "events mean what the entry says" {
+    assert call_for("claude", "{\"hook_event_name\":\"Stop\",\"last_assistant_message\":\"done\"}") == Call { op: "settled", text: "done" }
+    assert call_for("claude", "{\"hook_event_name\":\"Notification\",\"message\":\"may I\"}") == Call { op: "waiting", text: "may I" }
+    assert call_for("claude", "{\"hook_event_name\":\"SessionStart\"}") == Call { op: "ready" }
+    assert call_for("claude", "{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"go\"}") == Call { op: "working", text: "go" }
+    assert call_for("gemini", "{\"hook_event_name\":\"AfterAgent\",\"prompt_response\":\"done\"}") == Call { op: "settled", text: "done" }
+    assert call_for("gemini", "{\"hook_event_name\":\"BeforeAgent\",\"prompt\":\"go\"}") == Call { op: "working", text: "go" }
+}
+
+test "a broken number in an entry is refused, and words for ready tell unclear from done" {
+    for bad in ["lines = 0", "lines = many", "enter = 0", "enter = 99999"] { assert read_harnesses("[codex]\n$bad\n").problems.len() == 1 }
+    let r = read_harnesses("[codex]\nidle = ? for shortcuts\nlines = 2\n")
+    let h = harness_for(r.list, "codex")
+    assert h.seen("esc to interrupt\na\n? for shortcuts") is .Quiet
+    assert h.seen("something else") is .Unclear
+}
+
+test "a screen says whether it is busy, asking or quiet" {
+    let h = entry("codex")
+    assert h.seen("• Working (3s • esc to interrupt)\n› ") is .Busy
+    assert h.seen("Would you like to run the\n  following command?\n  $$ rm x\n› 1. Yes, proceed") is .Asking
+    assert h.seen("• Would you like me to go on?\n› ") is .Quiet
+    assert h.answer("╭────╮\n• All done.\n\n  ? for shortcuts\n") == "• All done.\n"
+}
+
+test "doctor finds the version and the options that are gone" {
+    assert version_in("2.1.358 (Claude Code)\n") == "2.1.358"
+    assert version_in("codex-cli 0.153.4\n") == "0.153.4"
+    assert version_in("Welcome\nv1.2.3\n") == "1.2.3"
+    let h = entry("claude")
+    assert lost_options(h, "--settings --model --effort --resume --continue") == ["--fork-session"]
+    assert lost_options(entry("codex"), "--model --config") == []
+}

@@ -1,0 +1,198 @@
+/// Which agent a session runs. An agent is a name for a command line, so `opus` can be
+/// `claude --model opus`; every harness is one too, and `codex:gpt-5.5:high` is a harness with a
+/// model and an effort.
+namespace orchex
+
+@derive(Eq, Show)
+pub struct Agent { pub name: str, pub command: str }
+
+pub struct Agents {
+    pub list: Vec<Agent>,
+    /// The one `c` starts here.
+    pub default: str,
+    /// Whether that is this project's own.
+    pub own: bool = false,
+    /// This project's own default when it is not installed, so that `default` is the usual one.
+    pub skipped: str = "",
+    /// Agents whose program is not installed.
+    pub missing: Vec<str> = [],
+    pub harnesses: Vec<Harness> = [],
+}
+
+/// The default until the config names another.
+pub const DEFAULT_AGENT: str = "claude"
+/// The agent the conductor runs until the config names another.
+pub const DEFAULT_CONDUCTOR: str = "pi"
+
+/// What is offered before the config adds to it or changes it.
+priv fn builtin_agents(hs: Vec<Harness>) -> Vec<Agent> {
+    let out: Vec<Agent> = []
+    for name in ["claude", "pi"] { for h in hs { if h.name == name { out.push(Agent { name: name.clone(), command: h.command.clone() }) } } }
+    for m in ["opus", "sonnet", "haiku"] { out.push(Agent { name: "claude-$m", command: "claude:$m" }) }
+    for h in hs { if h.name != "claude" && h.name != "pi" { out.push(Agent { name: h.name.clone(), command: h.command.clone() }) } }
+    out
+}
+
+/// Splits a `key = value` line; `.None` for comments, blanks and lines without both.
+pub fn config_line(raw: str) -> Option<(str, str)> {
+    let line = raw.trim()
+    if line.is_empty() || line.starts_with("#") { return .None }
+    let eq = line.find("=") ?? line.len()
+    if eq == line.len() { return .None }
+    let key = line[0..eq].trim().clone()
+    let val = line[eq + 1..line.len()].trim().clone()
+    if key.is_empty() || val.is_empty() { .None } else { .Some((key, val)) }
+}
+
+/// Reads `agent = <name>` (the default), `agent.<name> = <command>` and
+/// `project.<project>.agent = <name>`, as they are for the project in `dir`; empty for none.
+pub fn parse_agents(text: str, harnesses: Vec<Harness>, dir: str) -> Agents {
+    let list = builtin_agents(harnesses)
+    let wanted = DEFAULT_AGENT
+    let by_name = ""
+    let by_dir = ""
+    for raw in text.lines() {
+        if config_line(raw) is .Some((key, val)) {
+            if key == "agent" { wanted = val.clone() }
+            if !dir.is_empty() && key == "project.${base_name(dir)}.agent" { by_name = val.clone() }
+            if !dir.is_empty() && key == "project.$dir.agent" { by_dir = val.clone() }
+            if key.starts_with("agent.") && key.len() > 6 {
+                let name = key[6..key.len()].clone()
+                let found = false
+                for a in mut list { if a.name == name { a.command = val.clone(); found = true } }
+                if !found { list.push(Agent { name, command: val.clone() }) }
+            }
+        }
+    }
+    let out = Agents { list: move list, default: DEFAULT_AGENT, harnesses: harnesses.clone() }
+    if out.find(wanted) is .Ok(_) { out.default = wanted }
+    // The folder's own line counts before one for any project of that name.
+    let here = if by_dir.is_empty() { by_name } else { by_dir }
+    if !here.is_empty() && here != NO_DEFAULT && out.find(here) is .Ok(_) { out.default = here; out.own = true }
+    out
+}
+
+/// What a project's line says when it goes by the usual default again.
+pub const NO_DEFAULT: str = "default"
+
+/// The agents for the project in `dir`, from the files as they are now.
+/// `path` is the `PATH` their programs are looked for on.
+pub fn load_agents(home: str, dir: str, path: str) -> Agents needs { std.sys.Fs } {
+    let config = read_or_empty(std.path.join(home, "config"))
+    let hs = read_harnesses(read_or_empty(harnesses_path(home))).list
+    let out = parse_agents(config, hs, dir)
+    for a in out.list { if out.command(a.name) is .Some(cmd) && !harness_for(hs, cmd).missing(cmd, path).is_empty() { out.missing.push(a.name.clone()) } }
+    if out.own && !out.gone(out.default, path).is_empty() {
+        out.skipped = out.default.clone()
+        out.own = false
+        out.default = parse_agents(config, hs, "").default
+    }
+    out
+}
+
+/// Why `name` can't be started for want of its program, or empty.
+pub fn Agents.gone(a: Agents, name: str, path: str) -> str needs { std.sys.Fs } {
+    if a.find(name) is .Ok(cmd) { harness_for(a.harnesses, cmd).missing(cmd, path) } else { "" }
+}
+
+/// What to say where a project's own default was passed over, or empty.
+pub fn Agents.passed_over(a: Agents) -> str {
+    if a.skipped.is_empty() { "" } else { "This project's own default, ${a.skipped}, is not installed, so it is ${a.default}." }
+}
+
+/// The config key for the default of the project in `dir`: its name, or the whole folder when one of
+/// `others` has the same name.
+pub fn project_key(dir: str, others: Vec<str>) -> str {
+    for o in others { if o != dir && base_name(o) == base_name(dir) { return "project.$dir.agent" } }
+    "project.${base_name(dir)}.agent"
+}
+
+/// `harness:model:effort` in its parts, the last two empty when left out. A model may have a colon of
+/// its own if the effort's is there too.
+pub fn split_spec(spec: str) -> (str, str, str) {
+    let a = spec.find(":") ?? spec.len()
+    if a == spec.len() { return (spec.clone(), "", "") }
+    let rest = spec[a + 1..spec.len()].clone()
+    let b = rest.len()
+    for i in 0..rest.len() { if rest.byte(i) == ':' { b = i } }
+    if b == rest.len() { (spec[0..a].clone(), rest, "") } else { (spec[0..a].clone(), rest[0..b].clone(), rest[b + 1..rest.len()].clone()) }
+}
+
+/// The command for `name`, or for the default agent when it is empty, or why there is none.
+pub fn Agents.find(a: Agents, name: str) -> Result<str, str> {
+    match a.parts(if name.is_empty() { a.default } else { name }, 0) {
+        .Ok((cmd, model, effort)) => harness_for(a.harnesses, cmd).tuned(cmd, model, effort)
+        .Err(why) => .Err(why)
+    }
+}
+
+/// An agent's command line without its model and effort, and those. What is named last counts, so
+/// `claude-opus:sonnet` is Sonnet.
+priv fn Agents.parts(a: Agents, name: str, depth: u64) -> Result<(str, str, str), str> {
+    let spec = name.clone()
+    for x in a.list { if x.name == name { spec = x.command.clone() } }
+    let listed = spec != name || a.has(name)
+    let (base, model, effort) = split_spec(spec)
+    let tuned = !model.is_empty() || !effort.is_empty()
+    // A command line, or a path with a colon in it.
+    if listed && !(tuned && depth < 5 && a.knows(base)) { return .Ok((spec, "", "")) }
+    if !tuned { return .Err("no agent called $name") }
+    let inner: Result<(str, str, str), str> = .Err("no agent called $base")
+    if base == name { for h in a.harnesses { if h.name == base { inner = .Ok((h.command.clone(), "", "")) } } }
+    else if a.knows(base) { inner = a.parts(base, depth + 1) }
+    match inner {
+        .Ok((cmd, m, e)) => .Ok((cmd, if model.is_empty() { m } else { model }, if effort.is_empty() { e } else { effort }))
+        .Err(why) => .Err(why)
+    }
+}
+
+/// `agent` with a model and an effort of its own, where they are not empty.
+pub fn tuned_agent(agent: str, model: str, effort: str) -> str {
+    if model.is_empty() && effort.is_empty() { return agent.clone() }
+    let (base, m, e) = split_spec(agent)
+    "$base:${if model.is_empty() { m } else { model }}:${if effort.is_empty() { e } else { effort }}"
+}
+
+priv fn Agents.has(a: Agents, name: str) -> bool {
+    for x in a.list { if x.name == name { return true } }
+    false
+}
+
+priv fn Agents.knows(a: Agents, name: str) -> bool {
+    for h in a.harnesses { if h.name == name { return true } }
+    a.has(name)
+}
+
+pub fn Agents.command(a: Agents, name: str) -> Option<str> {
+    match a.find(name) { .Ok(c) => .Some(c), .Err(_) => .None }
+}
+
+/// The harness `name` runs in, or an empty one.
+pub fn Agents.harness(a: Agents, name: str) -> Harness {
+    match a.find(name) { .Ok(c) => harness_for(a.harnesses, c), .Err(_) => Harness {} }
+}
+
+pub fn Agents.matching(a: Agents, query: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..a.list.len() { if a.list[i].name.contains(query) { out.push(i) } }
+    out
+}
+
+/// `text` with each `(key, value)` set: in place where the key is already there, at the end where
+/// not. Every other line, comments included, is kept.
+pub fn set_config(text: str, sets: Vec<(str, str)>) -> str {
+    let out = ""
+    let done: Vec<str> = []
+    for raw in text.lines() {
+        let line = raw.clone()
+        let eq = raw.find("=") ?? raw.len()
+        if eq < raw.len() && !raw.trim().starts_with("#") {
+            let key = raw[0..eq].trim().clone()
+            for (k, v) in sets { if k == key { line = "$k = $v"; done.push(k.clone()) } }
+        }
+        out.push(line)
+        out.push("\n")
+    }
+    for (k, v) in sets { if !done.contains(k) { out.push("$k = $v\n") } }
+    out
+}

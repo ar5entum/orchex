@@ -1,0 +1,360 @@
+/// The command line: `::` over ssh or in a small window, `:` in the project list, `ctrl+b :` anywhere. It reaches every
+/// action with ordinary characters.
+namespace orchex
+
+/// A key or click has come. The window in use decides the size of what it shows, so after a pause
+/// it says its sizes again: another one, such as a phone, may have changed them.
+pub fn Ui.touch(mut u: Ui) {
+    if u.touched != 0 && u.now > u.touched + 2_000_000_000 { u.claim = true; u.fit_panes() }
+    u.touched = u.now
+}
+
+/// Where `is_small` says so, a second `:` in a row opens the command line; one space between them does
+/// not matter. The program was already sent the first, so it is rubbed out: nothing typed ever waits
+/// to see what comes next.
+pub fn Ui.colons(mut u: Ui, code: u32, mods: u8, kind: u8) -> bool {
+    if kind == terminal.KEY_RELEASE { return false }
+    let plain = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) == 0
+    let sid = u.focused_sid()
+    if colons_in(code) == 0 || !plain || !u.small() || u.focus is .Side {
+        if plain && is_gap(code) && u.colon != 0 && u.colon == sid && !u.gap { u.gap = true; return false }
+        // Shift and its like are no key press of their own.
+        if to_vt_key(code, mods, kind, 0) is .Some(_) { u.colon = 0; u.gap = false }
+        return false
+    }
+    if u.state.session(sid) is .Some(s) && s.alive && u.view_at(sid) is .Some(i) {
+        let sent: u64 = if u.colon != sid { 0 } else if u.gap { 2 } else { 1 }
+        // The program being sent the first colon brings its pane back to the end.
+        if sent == 0 { u.gap = false; u.place = u.views[i].term.viewport_offset() }
+        u.colon = sid
+        if sent == 0 && colons_in(code) < 2 { return false }
+        for _ in 0..sent {
+            let b = u.views[i].term.encode_key(vt.KeyEvent { key: .Backspace, mods: vt.KeyMods.from_ui_bits(0), action: .Press }, .Both)
+            u.type_into(sid, b.view_of())
+        }
+        if u.place > 0 { u.views[i].term.scroll(.Delta(u.place.to_i64())) }
+        // Kept, so that a third one can give the program its two.
+    } else { u.colon = 0 }
+    u.notice = ""
+    u.start_mode(.Command)
+    true
+}
+
+/// The key that `code` stands for on a small window, where there may be no Esc, Tab or arrows:
+/// backspace with nothing typed goes back, `:` moves down a list, `=` sets the default agent.
+pub fn Ui.plain_key(mut u: Ui, code: u32, mods: u8) -> (u32, u8) {
+    let list = u.mode is .Projects || u.mode is .Scope || u.mode is .Picker || u.mode is .Agents
+    if u.mode is .Command && code == terminal.KEY_BACKSPACE && u.input.is_empty() { return (terminal.KEY_ESCAPE, 0) }
+    if !u.small() || !(list || u.mode is .Compose) { return (code, mods) }
+    if code == terminal.KEY_BACKSPACE && u.input.is_empty() { return (terminal.KEY_ESCAPE, 0) }
+    // In a path they are part of it.
+    if !list || u.input.starts_with("/") || u.input.starts_with("~") { return (code, mods) }
+    if code == '=' && u.mode is .Agents { return (terminal.KEY_TAB, 0) }
+    if colons_in(code) == 0 { return (code, mods) }
+    let n = match u.mode {
+        .Picker => match_themes(u.themes, u.input).len(),
+        .Agents => u.agents.matching(u.input).len(),
+        _ => u.project_rows().len(),
+    }
+    if n > 1 && u.pick + 1 >= n { u.pick = 1; return (terminal.KEY_UP, 0) }
+    (terminal.KEY_DOWN, 0)
+}
+
+pub fn Ui.command_key(mut u: Ui, key: u32, mods: u8) needs { std.sys.Fs } {
+    let code = key
+    if colons_in(code) > 0 && u.input.is_empty() {
+        // `:::` is how to type `::`. Where one `:` was enough to get here, a second is only habit.
+        if u.colon != 0 { u.type_into(u.colon, if u.gap { ": :" } else { "::" }); u.colon = 0; u.gap = false; u.mode = .Normal }
+        return
+    }
+    if is_gap(code) {
+        // Before the word it is the keyboard's, and the third `:` may still come.
+        if u.input.is_empty() { return }
+        code = ' '
+    }
+    u.colon = 0
+    u.gap = false
+    if code == terminal.KEY_TAB {
+        let hits = match_commands(u.input)
+        if hits.len() > 0 && !u.input.contains(" ") { u.input = "${hits[0].0} " }
+        return
+    }
+    if !u.edit(code, mods) { return }
+    let line = plain_spaces(u.input).trim()
+    u.start_mode(.Normal)
+    if line.is_empty() { line = u.again.clone() }
+    if !line.is_empty() { u.run_command(line) }
+}
+
+/// Runs one typed line. Key names press keys, everything else is a command or the start of one.
+pub fn Ui.run_command(mut u: Ui, line: str) needs { std.sys.Fs } {
+    let keys = keys_named(line, false)
+    if keys.len() > 0 {
+        u.again = line.clone()
+        for (code, mods) in keys { u.press_typed(code, mods) }
+        return
+    }
+    let hits = match_commands(line)
+    if hits.len() == 0 { u.notice = "no command ${split_word(line).0}; ${if u.focus is .Side { ":" } else { u.hint("ctrl+b :", "::") }} lists them"; return }
+    let word = hits[0].0.clone()
+    let (_, arg) = split_word(line)
+    if key_named(word, false) is .Some(_) { u.run_command("$word $arg"); return }
+    if word == "pgup" || word == "pgdn" || word == "next" || word == "prev" { u.again = word.clone() }
+
+    if word == "list" { u.leave_float(); u.focus = .Side }
+    else if word == "chat" { u.leave_float(); for s in u.state.sessions { if s.kind == "conductor" { u.open_session(s.id) } } }
+    else if word == "back" { u.leave_float(); u.focus = .Main }
+    else if word == "next" || word == "prev" { u.leave_float(); u.step_session(word == "next") }
+    else if word == "open" { u.open_named(arg) }
+    else if word == "send" { u.send_typed(arg) }
+    else if word == "read" { u.ask = .Read }
+    else if word == "copy" { u.ask = .Copy(arg) }
+    else if word == "pgup" || word == "pgdn" { u.turn(word == "pgup") }
+    else if word == "scroll" {
+        if scroll_lines(arg) is .Some(n) { u.again = "scroll $arg"; u.scroll_by(n) } else { u.notice = "scroll -10 goes back ten lines, scroll 10 forward" }
+    }
+    else if word == "top" || word == "bottom" { u.scroll_end(word == "top") }
+    else if word == "new" { let _ = u.command('c') }
+    else if word == "agent" { let _ = u.command('C'); u.filter(arg) }
+    else if word == "default" { u.set_default(arg) }
+    else if word == "close" { let _ = u.command('x') }
+    else if word == "focus" { u.prefix_key('p', 0, terminal.KEY_PRESS, 0); u.filter(arg) }
+    else if word == "add" { let _ = u.command('a'); u.filter(arg) }
+    else if word == "theme" { u.prefix_key('t', 0, terminal.KEY_PRESS, 0); if !arg.is_empty() { u.filter(arg); u.preview() } }
+    else if word == "light" { u.prefix_key('T', 0, terminal.KEY_PRESS, 0) }
+    else if word == "term" { u.leave_float(); u.open_split(if u.split is .Hidden { .Beside } else { u.split }) }
+    else if word == "float" { u.term_key('i') }
+    else if word == "beside" { u.leave_float(); u.term_key('v') }
+    else if word == "below" { u.leave_float(); u.term_key('h') }
+    else if word == "hide" { if u.focus is .Float { u.leave_float() } else { u.hide_split() } }
+    else if word == "resize" { u.start_resize() }
+    else if word == "swarm" { u.ask = .Swarm(arg) }
+    else if word == "trees" { u.run_job(if arg.is_empty() { "worktrees" } else { "worktrees $arg" }) }
+    else if word == "prune" { u.run_job("worktrees prune") }
+    else if word == "merge" || word == "resolve" || word == "discard" {
+        if arg.is_empty() { u.notice = "which one? $word NAME; the command trees lists them" } else { u.run_job("$word $arg") }
+    }
+    else if word == "isolate" { u.isolate(arg) }
+    else if word == "setup" { u.setup(arg) }
+    else if word == "cancel" {
+        if is_swarm_id(arg) { u.swarm = arg; u.start_mode(.ConfirmCancel) } else { u.notice = "which one? cancel s1, say; the command swarm lists them" }
+    }
+    else if word == "key" {
+        let named = keys_named(arg, true)
+        if named.len() == 0 { u.notice = "key takes key names: key x, key ctrl+c, key f5" } else { u.again = "key $arg" }
+        for (code, mods) in named { u.press_typed(code, mods) }
+    }
+    else if word == "size" { u.notice = "${u.cols}x${u.rows}: ${size_verdict(u.cols, u.rows, u.remote)}" }
+    else if word == "help" { u.show_help() }
+    else if word == "leave" { u.quit = true }
+}
+
+/// A key press given by name goes where a real one would.
+priv fn Ui.press_typed(mut u: Ui, code: u32, mods: u8) needs { std.sys.Fs } {
+    if u.focus is .Side { u.side_key(code) } else { u.pane_key(code, mods, terminal.KEY_PRESS, 0) }
+}
+
+priv fn Ui.leave_float(mut u: Ui) { if u.focus is .Float { u.focus = u.back } }
+
+/// Starts a list with `arg` already typed into it.
+priv fn Ui.filter(mut u: Ui, arg: str) {
+    if arg.is_empty() || !(u.mode is .Agents || u.mode is .Projects || u.mode is .Scope || u.mode is .Picker) { return }
+    u.input = arg.clone()
+    u.pick = 0
+}
+
+priv fn Ui.open_named(mut u: Ui, arg: str) {
+    u.leave_float()
+    if arg.is_empty() { u.focus = .Side; return }
+    let want = loose(arg.lower())
+    for shells in 0..2u64 {
+        for r in tree(u.state) {
+            if r is .Session(id) && u.state.session(id) is .Some(s) && (s.kind == "shell") == (shells == 1) && loose(u.label(id).lower()).contains(want) {
+                u.open_session(id)
+                return
+            }
+        }
+    }
+    u.notice = "no session called $arg"
+}
+
+priv fn Ui.send_typed(mut u: Ui, arg: str) needs { std.sys.Fs } {
+    let _ = u.command('m')
+    if !(u.mode is .Compose) || arg.is_empty() { return }
+    u.input = arg.clone()
+    u.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, 0)
+}
+
+/// The pane that scrolling is about: the focused one, or from the list the open session.
+priv fn Ui.scrolled_sid(u: Ui) -> u32 { if u.focus is .Side { u.open } else { u.focused_sid() } }
+
+/// Scrolls a page back or forward.
+pub fn Ui.turn(mut u: Ui, back: bool) {
+    let .Some(i) = u.view_at(u.scrolled_sid()) else { return }
+    if !u.views[i].term.is_alt_screen() { u.views[i].term.scroll(if back { .PageUp } else { .PageDown }); return }
+    // A notch of the wheel is a line in Pi and about three in others.
+    let n = std.num.max(u.views[i].term.rows() / 4, 1).to_i64()
+    u.scroll_by(if back { 0 - n } else { n })
+}
+
+/// Scrolls `lines` forward, or back when negative. A program that has the whole screen, as Pi and
+/// Claude do, keeps its own history, so it is given the wheel, or the page key if it takes no mouse.
+pub fn Ui.scroll_by(mut u: Ui, lines: i64) {
+    let sid = u.scrolled_sid()
+    let .Some(i) = u.view_at(sid) else { return }
+    if !u.views[i].term.is_alt_screen() { u.views[i].term.scroll(.Delta(0 - lines)); return }
+    if lines == 0 { return }
+    let back = lines < 0
+    if u.views[i].term.modes().mouse_tracking is .None { u.press_page(i, back); return }
+    let (rows, cols) = (u.views[i].term.rows(), u.views[i].term.cols())
+    let all = std.bytes.Bytes.new()
+    if to_vt_mouse(if back { terminal.MOUSE_SCROLL_UP } else { terminal.MOUSE_SCROLL_DOWN }, 0, cols / 2, rows / 3, 0) is .Some(ev) {
+        for _ in 0..std.num.min((if back { 0 - lines } else { lines }).to_u64(), 500) { let b = u.views[i].term.encode_mouse(ev); all.push_bytes(b.view_of()) }
+    }
+    u.send(MSG_INPUT, sid, all.view_of())
+}
+
+/// Gives the program in view `i` the page key.
+pub fn Ui.press_page(mut u: Ui, i: u64, back: bool) { u.press_scroll_key(i, if back { terminal.KEY_PAGE_UP } else { terminal.KEY_PAGE_DOWN }, 0) }
+
+priv fn Ui.press_scroll_key(mut u: Ui, i: u64, code: u32, mods: u8) {
+    let .Some(ev) = to_vt_key(code, mods, terminal.KEY_PRESS, 0) else { return }
+    let b = u.views[i].term.encode_key(ev, .Both)
+    let sid = u.views[i].sid
+    u.send(MSG_INPUT, sid, b.view_of())
+}
+
+/// Scrolls to the start, or to the end, where the pane follows new output again. Pi and Claude both
+/// have ctrl+home and ctrl+end for it.
+pub fn Ui.scroll_end(mut u: Ui, top: bool) {
+    let .Some(i) = u.view_at(u.scrolled_sid()) else { return }
+    if u.views[i].term.is_alt_screen() { u.press_scroll_key(i, if top { terminal.KEY_HOME } else { terminal.KEY_END }, terminal.MOD_CTRL) }
+    else { u.views[i].term.scroll(if top { .Top } else { .Bottom }) }
+}
+
+/// The keys as a box, or on a small window the commands as a page.
+pub fn Ui.show_help(mut u: Ui) {
+    if !u.small() { u.mode = .Help; return }
+    let text = "Type :: in a session, or : in the list, then a word and enter. The start of a word is enough. Enter alone repeats the last key or page.\n\n"
+    for (word, says) in COMMANDS { text.push("$word  $says\n") }
+    text.push("\n::: types :: itself.\nIn lists : is next, and backspace goes back.\n")
+    u.show_page([Part { head: "", text }], false)
+}
+
+/// Opens a page on its last message, or on the end of one text when `end`.
+priv fn Ui.show_page(mut u: Ui, move parts: Vec<Part>, end: bool) {
+    u.page = Page { parts: move parts }
+    u.page.fit(u.cols)
+    let n = u.page.parts.len()
+    if n > 1 { u.page.top = u.page.start_of(n - 1) }
+    else if end && u.page.lines.len() + 1 > u.rows { u.page.top = u.page.lines.len() + 1 - u.rows }
+    u.start_mode(.Read)
+}
+
+pub fn Ui.page_key(mut u: Ui, code: u32, mods: u8) {
+    let h = u.rows - 1
+    let n = u.page.lines.len()
+    let last = if n == 0 { 0 } else { n - 1 }
+    if code == 'q' || code == terminal.KEY_ESCAPE || code == terminal.KEY_BACKSPACE { u.mode = .Normal }
+    else if code == ' ' || code == terminal.KEY_ENTER || code == terminal.KEY_PAGE_DOWN { if u.page.top + h < n { u.page.top += h } }
+    else if code == 'b' || code == terminal.KEY_PAGE_UP { u.page.top = if u.page.top > h { u.page.top - h } else { 0 } }
+    else if code == 'j' || code == terminal.KEY_DOWN { u.page.top = std.num.min(u.page.top + 1, last) }
+    else if code == 'k' || code == terminal.KEY_UP { if u.page.top > 0 { u.page.top -= 1 } }
+    else if code == 'g' || code == terminal.KEY_HOME { u.page.top = 0 }
+    else if code == 'G' || code == terminal.KEY_END { u.page.top = if n > h { n - h } else { 0 } }
+    else if code == 'n' { u.page.step(true) }
+    else if code == 'p' { u.page.step(false) }
+    else if code == 'c' { let text = u.page.here(); u.mode = .Normal; u.to_clipboard(text) }
+}
+
+/// Sends `text` to the clipboard of the machine the person is at, through its terminal. There is no
+/// telling whether that terminal took it.
+priv fn Ui.to_clipboard(mut u: Ui, text: str) {
+    if text.trim().is_empty() { u.notice = "nothing to copy"; return }
+    let (code, whole) = clip_code(text)
+    let n = text.trim().count("\n") + 1
+    u.clip = code
+    u.notice = "copied ${if whole { "" } else { "the end of " }}$n line${if n == 1 { "" } else { "s" }}. If nothing pastes, your terminal app blocks it: use read and select"
+}
+
+/// The focused pane's text, or the open session's from the list, with its last `back` lines of history.
+priv fn Ui.pane_text(u: Ui, back: u64) -> str {
+    let sid = if u.focus is .Side { u.open } else { u.focused_sid() }
+    if u.view_at(sid) is .Some(i) { u.views[i].term.format_plain(if u.views[i].term.is_alt_screen() { 0 } else { back }).trim_end() } else { "" }
+}
+
+/// The main chat's messages from Pi's own file, if it is what is on screen.
+priv fn Ui.chat_parts(u: Ui) -> Vec<Part> needs { std.sys.Fs, std.sys.Env } {
+    let sid = if u.focus is .Side { u.open } else { u.focused_sid() }
+    let main = if u.state.session(sid) is .Some(s) { s.kind == "conductor" } else { false }
+    let .Some(user) = std.sys.Env.var("HOME") else { return [] }
+    let dir = std.sys.Fs.resolve(std.path.join(u.home, "conductor")) ?? ""
+    if !main || dir.is_empty() { return [] }
+    let files = newest_files(std.path.join(user, ".pi/agent/sessions/${pi_slug(dir)}"))
+    if files.len() == 0 { [] } else { pi_parts(read_part(files[0].dir, true)) }
+}
+
+/// Runs one of Orchex's own commands in the main pane, where it can ask things and its output stays.
+/// The last one that is over makes way.
+priv fn Ui.run_job(mut u: Ui, line: str) {
+    if !u.state.jobs { u.notice = "this needs a restart first: orchex stop, then orchex"; return }
+    for s in u.state.sessions { if s.kind == "job" && !s.alive { u.send(MSG_KILL, s.id, b"") } }
+    u.leave_float()
+    let (rows, cols) = u.start_size(false, false)
+    u.send(MSG_SPAWN, 0, std.json.encode(SpawnReq { project: u.project(), kind: "job", rows, cols, task: line.clone() }))
+}
+
+/// Says whether new sessions in this project get a worktree, after setting it if `to` is on or off.
+priv fn Ui.isolate(mut u: Ui, to: str) needs { std.sys.Fs } {
+    let dir = u.project_dir()
+    if dir.is_empty() { u.notice = u.hint("choose a project first", "choose a project in ::list"); return }
+    if to == "on" || to == "off" {
+        let all: Vec<str> = []
+        for p in u.state.projects { all.push(p.dir.clone()) }
+        u.notice = ""
+        u.save_config([(project_line(dir, all, "worktrees"), to.clone())])
+        if !u.notice.is_empty() { return }
+    } else if !to.is_empty() { u.notice = "isolate on, or isolate off"; return }
+    let on = wants_trees(read_or_empty(std.path.join(u.home, "config")), dir)
+    u.notice = "${base_name(dir)}: new sessions ${if on { "get their own worktree" } else { "share the folder" }}"
+}
+
+/// Says what each new worktree of this project runs first, after setting it to `cmd` if that is given.
+priv fn Ui.setup(mut u: Ui, cmd: str) needs { std.sys.Fs } {
+    let dir = u.project_dir()
+    if dir.is_empty() { u.notice = u.hint("choose a project first", "choose a project in ::list"); return }
+    if !cmd.is_empty() {
+        let all: Vec<str> = []
+        for p in u.state.projects { all.push(p.dir.clone()) }
+        u.notice = ""
+        u.save_config([(project_line(dir, all, "setup"), cmd.clone())])
+        if !u.notice.is_empty() { return }
+    }
+    let now = project_value(read_or_empty(std.path.join(u.home, "config")), dir, "setup")
+    u.notice = "${base_name(dir)}: ${if now.is_empty() { "no setup command; setup npm ci sets one" } else if now == "none" { "new worktrees are not set up" } else { "each new worktree runs: $now" }}"
+}
+
+/// Does what a command asked for that reaches outside this process.
+pub fn Ui.answer_ask(mut u: Ui) needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net } {
+    let ask = u.ask.clone()
+    u.ask = .Nothing
+    match ask {
+        .Nothing => {}
+        .Read => {
+            let parts = u.chat_parts()
+            if parts.len() == 0 { parts.push(Part { head: "", text: u.pane_text(REPLAY_ROWS) }) }
+            u.show_page(move parts, true)
+        }
+        .Copy(arg) => {
+            let n = std.text.parse_u64(arg) ?? 0
+            let parts = if n == 0 { u.chat_parts() } else { [] }
+            u.to_clipboard(if n > 0 { tail_lines(u.pane_text(REPLAY_ROWS), n) }
+                else if parts.len() > 0 { pick_part(parts, arg) }
+                else { u.pane_text(if arg == "all" { REPLAY_ROWS } else { 0 }) })
+        }
+        .Swarm(arg) => {
+            let text = if arg.is_empty() { show_all(u.home) } else { match show_one(u.home, arg) { .Ok(t) => t, .Err(why) => why } }
+            u.show_page([Part { head: "", text }], false)
+        }
+    }
+}

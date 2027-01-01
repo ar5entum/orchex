@@ -1,0 +1,58 @@
+/// Turns what the outer terminal reports into what an embedded one expects.
+namespace orchex
+
+priv fn named_key(code: u32) -> Option<vt.Key> {
+    if code == terminal.KEY_ENTER { return .Some(.Enter) }
+    if code == terminal.KEY_TAB { return .Some(.Tab) }
+    if code == terminal.KEY_BACKSPACE { return .Some(.Backspace) }
+    if code == terminal.KEY_ESCAPE { return .Some(.Escape) }
+    if code == terminal.KEY_INSERT { return .Some(.Insert) }
+    if code == terminal.KEY_DELETE { return .Some(.Delete) }
+    if code == terminal.KEY_LEFT { return .Some(.Left) }
+    if code == terminal.KEY_RIGHT { return .Some(.Right) }
+    if code == terminal.KEY_UP { return .Some(.Up) }
+    if code == terminal.KEY_DOWN { return .Some(.Down) }
+    if code == terminal.KEY_HOME { return .Some(.Home) }
+    if code == terminal.KEY_END { return .Some(.End) }
+    if code == terminal.KEY_PAGE_UP { return .Some(.PageUp) }
+    if code == terminal.KEY_PAGE_DOWN { return .Some(.PageDown) }
+    if code >= terminal.KEY_F1 && code < terminal.KEY_F1 + 12 { return .Some(.F((code - terminal.KEY_F1 + 1).to_u8())) }
+    .None
+}
+
+/// Whether `code` is a character a key types.
+pub fn is_text(code: u32) -> bool {
+    code >= 32 && code != 127 && code < 0x110000 && !(code >= 0xe000 && code <= 0xf8ff) && named_key(code) is .None
+}
+
+priv fn lower(c: u32) -> u32 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// The key press to encode for a pane, or `.None` for keys no app is sent.
+pub fn to_vt_key(code: u32, mods: u8, kind: u8, key: u32) -> Option<vt.KeyEvent> {
+    let m = vt.KeyMods.from_ui_bits(mods)
+    let action: vt.KeyAction = if kind == terminal.KEY_RELEASE { .Release } else if kind == terminal.KEY_REPEAT { .Repeat } else { .Press }
+    if named_key(code) is .Some(k) { return .Some(vt.KeyEvent { key: k, mods: m, action }) }
+    if !is_text(code) { return .None }
+    let base = lower(if key != 0 { key } else { code })
+    let plain = !m.ctrl && !m.alt && !m.super_key
+    .Some(vt.KeyEvent {
+        key: .Char(if plain && key == 0 { code } else { base }),
+        mods: m,
+        action,
+        text: if plain && !(action is .Release) { std.text.from_scalar(code) } else { "" },
+        shifted_key: if m.shift && code != base { .Some(code) } else { .None },
+    })
+}
+
+pub fn to_vt_mouse(kind: u8, button: u8, col: u64, row: u64, mods: u8) -> Option<vt.MouseEvent> {
+    let held: vt.MouseButton = if button == 0 { .Left } else if button == 1 { .Middle } else { .Right }
+    let (b, a): (vt.MouseButton, vt.MouseAction) =
+        if kind == terminal.MOUSE_PRESS { (held, .Press) }
+        else if kind == terminal.MOUSE_RELEASE { (held, .Release) }
+        else if kind == terminal.MOUSE_DRAG { (held, .Move) }
+        else if kind == terminal.MOUSE_MOVE { (.None, .Move) }
+        else if kind == terminal.MOUSE_SCROLL_UP { (.WheelUp, .Press) }
+        else if kind == terminal.MOUSE_SCROLL_DOWN { (.WheelDown, .Press) }
+        else { return .None }
+    .Some(vt.MouseEvent { button: b, action: a, mods: vt.KeyMods.from_ui_bits(mods), col, row })
+}

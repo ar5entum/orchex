@@ -1,0 +1,14 @@
+/// Orchex: one terminal for every project and agent session.
+Package {
+    name: "orchex"
+    version: "0.1.0"
+    entry: "orchex.main"
+    toolchain: "0.0.23"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "vt", source: .Blood }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

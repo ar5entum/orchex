@@ -1,0 +1,40 @@
+ ! 60-word story in s.txt        +
+
+  ┃
+  ┃  Write a 60 word story into the file s.txt, then answer done.
+  ┃
+
+     + 2 edits, 1 thought
+  ┃
+  ┃  ⠋ wc -w s.txt
+  ┃
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  ┃
+  ┃  △ Permission required
+  ┃
+  ┃  $ wc -w s.txt
+  ┃
+  ┃
+  ┃   Allow once   Always allow   Reject                                 ctrl+f fullscreen  ⇆ select  enter confirm
+  ┃
+

@@ -1,0 +1,39 @@
+namespace orchex
+
+test "project names come from the last path part" {
+    assert base_name("/a/b/orchex") == "orchex"
+    assert base_name("/a/b/") == "b"
+    assert base_name("/") == "/"
+}
+
+test "adding a project twice keeps one" {
+    let ps: Vec<ProjectInfo> = []
+    let next: u32 = 1
+    let a = add_project(mut ps, mut next, "/a")
+    let b = add_project(mut ps, mut next, "/b")
+    assert a != b
+    assert add_project(mut ps, mut next, "/a") == a
+    assert ps.len() == 2
+}
+
+test "a replayed screen matches the original" {
+    let a = vt.Terminal.new(6, 30)
+    a.feed_str("one\r\n\x1b[31mred\x1b[0m two\r\n\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[?1h\x1b[2;4H")
+    let b = vt.Terminal.new(6, 30)
+    b.feed_str(replay_of(a))
+    for r in 0..6u64 { assert a.row_text(r) == b.row_text(r) }
+    assert b.cursor().row == 1 && b.cursor().col == 3
+    assert b.modes().bracketed_paste && b.modes().app_cursor
+    assert b.modes().mouse_tracking is .Button
+    assert b.modes().mouse_encoding is .Sgr
+    assert a.style_at(1, 0) == b.style_at(1, 0)
+}
+
+test "a full-screen app is replayed on the alternate screen" {
+    let a = vt.Terminal.new(4, 20)
+    a.feed_str("shell\r\n\x1b[?1049h\x1b[Hvim")
+    let b = vt.Terminal.new(4, 20)
+    b.feed_str(replay_of(a))
+    assert b.is_alt_screen()
+    assert b.row_text(0) == a.row_text(0)
+}

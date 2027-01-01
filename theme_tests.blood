@@ -1,0 +1,70 @@
+namespace orchex
+
+priv fn channel(c: u32) -> f64 {
+    let v = c.to_f64() / 255.0
+    if v <= 0.03928 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+}
+
+priv fn luminance(c: u32) -> f64 {
+    0.2126 * channel(c >> 16) + 0.7152 * channel((c >> 8) & 0xff) + 0.0722 * channel(c & 0xff)
+}
+
+priv fn contrast(a: u32, b: u32) -> f64 {
+    let x = luminance(a)
+    let y = luminance(b)
+    if x > y { (x + 0.05) / (y + 0.05) } else { (y + 0.05) / (x + 0.05) }
+}
+
+test "blood is the default and comes first" {
+    assert all_themes()[0].name == Settings {}.theme
+}
+
+test "NvChad themes are included and names are unique" {
+    let themes = all_themes()
+    assert themes.len() > 90
+    assert theme_index(themes, "everforest") is .Some(_)
+    assert theme_index(themes, "everforest_light") is .Some(_)
+    let seen: Set<str> = []
+    for t in themes { assert seen.insert(t.name.clone()) }
+}
+
+test "blood text is readable" {
+    for t in [blood_dark(), blood_light()] {
+        for c in [t.fg, t.muted, t.red, t.green, t.yellow, t.blue, t.purple, t.cyan, t.orange] {
+            assert contrast(c, t.bg) >= 4.5
+        }
+        assert contrast(t.muted, t.status_bg) >= 4.5
+    }
+}
+
+test "settings round trip and ignore junk" {
+    let s = Settings { theme: "everforest", toggle_dark: "everforest", toggle_light: "everforest_light" }
+    assert parse_settings(set_config("", s.entries())) == s
+    assert parse_settings("# hi\nnonsense\ntheme =\n") == Settings {}
+}
+
+test "toggle flips within the pair and enters it from outside" {
+    let s = Settings {}
+    assert s.toggled("blood") == "blood_light"
+    assert s.toggled("blood_light") == "blood"
+    assert s.toggled("nord") == "blood"
+}
+
+test "the system appearance moves only themes in the pair, once per change" {
+    let s = Settings { seen: "dark" }
+    assert s.follow("dark") == .None
+    assert s.follow("light") == .Some("blood_light")
+    s.theme = "nord"
+    assert s.follow("light") == .None
+}
+
+test "choosing a theme with a light partner sets the toggle pair" {
+    let themes = all_themes()
+    let s = Settings {}
+    s.choose(themes, "everforest_light")
+    assert s.toggled("everforest_light") == "everforest"
+    assert s.toggled("everforest") == "everforest_light"
+    s.choose(themes, "nord")
+    assert s.theme == "nord"
+    assert s.toggle_dark == "everforest"
+}

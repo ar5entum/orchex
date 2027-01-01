@@ -1,0 +1,59 @@
+namespace orchex
+
+priv fn ev(e: TreeEvent) -> str { "${std.json.encode(e)}\n" }
+
+priv fn made_tree(id: str) -> TreeEvent {
+    TreeEvent { ev: "made", tree: id.clone(), project: "/x/app", repo: "/x", inner: "app", path: "/h/trees/$id", branch: "orchex/fix", into: "main", base: "b0", title: "Fix it", harness: "pi" }
+}
+
+test "a worktree's branch is named after the session" {
+    assert tree_slug("Fix login redirect") == "fix-login-redirect"
+    assert tree_slug("  --Über/..; 'quoted' & more!  ") == "ber-quoted-more"
+    assert tree_slug("…") == "work"
+    assert tree_slug("a very long title that goes on and on and on for ever").len() <= 40
+}
+
+test "the log says what became of each worktree" {
+    let log = ev(made_tree("app/fix"))
+    log.push(ev(TreeEvent { ev: "committed", tree: "app/fix", commit: "c1", at: 5 }))
+    log.push("{\"ev\":\"comm")
+    log.push("\n")
+    let t = read_trees(log)
+    assert t.len() == 1 && t[0].commit == "c1" && t[0].used == 5 && t[0].gone.is_empty()
+    assert work_dir(t[0]) == "/h/trees/app/fix/app" && short_name(t[0]) == "fix"
+    log.push(ev(TreeEvent { ev: "merged", tree: "app/fix", commit: "c2" }))
+    assert read_trees(log)[0].merged == "c2"
+    log.push(ev(TreeEvent { ev: "committed", tree: "app/fix", commit: "c3" }))
+    assert read_trees(log)[0].merged.is_empty()
+    log.push(ev(TreeEvent { ev: "discarded", tree: "app/fix", commit: "c4" }))
+    assert read_trees(log)[0].gone == "discarded" && read_trees(log)[0].commit == "c4"
+    log.push(ev(made_tree("app/fix")))
+    assert read_trees(log).len() == 1 && read_trees(log)[0].gone.is_empty()
+}
+
+test "a name finds one worktree or none" {
+    let log = ev(made_tree("app/fix"))
+    log.push(ev(made_tree("app/fix-2")))
+    log.push(ev(made_tree("web/fix")))
+    let all = read_trees(log)
+    let open: Vec<(str, str, str)> = [("app/fix-2", "7", "idle")]
+    assert find_tree(all, open, "app/fix") is .Ok(t) && t.id == "app/fix"
+    assert find_tree(all, open, "7") is .Ok(t) && t.id == "app/fix-2"
+    assert find_tree(all, open, "fix") is .Err(why) && why == "fix could be app/fix or web/fix"
+    assert find_tree(all, open, "nope") is .Err(_)
+}
+
+test "both sides of a conflict are read" {
+    let c = clashes("a\n<<<<<<< HEAD\nours\n||||||| base\nold\n=======\ntheirs\nmore\n>>>>>>> x\nb\n<<<<<<< HEAD\n=======\nnew\n>>>>>>> x\n")
+    assert c == [Clash { line: 2, first: "ours\n", second: "theirs\nmore\n" }, Clash { line: 11, first: "", second: "new\n" }]
+}
+
+test "a project's settings count before the ones for all" {
+    assert wants_trees("", "/x/app")
+    assert !wants_trees("worktrees = off\n", "/x/app")
+    assert wants_trees("worktrees = off\nproject.app.worktrees = on\n", "/x/app")
+    assert !wants_trees("project.app.worktrees = on\nproject./x/app.worktrees = off\n", "/x/app")
+    assert project_value("project.app.test = npm test\n", "/x/app", "test") == "npm test"
+    assert project_line("/x/app", ["/x/app"], "test") == "project.app.test"
+    assert project_line("/x/app", ["/x/app", "/y/app"], "test") == "project./x/app.test"
+}

@@ -1,0 +1,658 @@
+/// Worktrees for ordinary sessions: each agent session in a git project works in a folder and on a
+/// branch of its own, and the person merges that branch when they want to. Git runs here, in
+/// processes apart from the daemon. What happened to each is in one log, `trees.jsonl`.
+namespace orchex
+
+/// A line of the log. `ev` is `made`, `opened`, `remade` (its folder had been deleted), `setup`,
+/// `committed`, `resolving`, `merged`, `refused`, `discarded` or `pruned`.
+@derive(std.Json, Eq, Show)
+pub struct TreeEvent {
+    pub ev: str, pub tree: str, pub at: u64 = 0, pub sid: u32 = 0,
+    /// With `made`: the project's folder, its repository, and where in it the project is.
+    pub project: str = "", pub repo: str = "", pub inner: str = "",
+    pub path: str = "", pub branch: str = "", pub title: str = "", pub harness: str = "",
+    /// The branch it is merged into, and the commit of it that this is about.
+    pub into: str = "", pub base: str = "",
+    pub commit: str = "", pub tested: str = "", pub text: str = "",
+    /// With `setup`: the command, and files it left that git does not ignore. `text` is why it failed.
+    @std.Json(omit_empty) pub ran: str = "", @std.Json(omit_empty) pub spilled: str = "",
+}
+
+/// A worktree, from the log.
+@derive(Eq, Show)
+pub struct Tree {
+    /// `<project>/<name>`, which is also where it is under `trees`.
+    pub id: str, pub project: str, pub repo: str, pub inner: str, pub path: str, pub branch: str,
+    pub into: str, pub base: str, pub title: str, pub harness: str, pub used: u64,
+    /// `pruned` or `discarded` when it is gone, and its last known commit.
+    pub gone: str = "", pub commit: str = "",
+    /// The commit its last merge made, until there is newer work.
+    pub merged: str = "",
+    /// The setup command that worked in this folder, and what there is to say about the last one.
+    pub ready: str = "", pub trouble: str = "",
+}
+
+/// A conversation that began in the project's own folder goes on there.
+pub const IN_PLACE: str = "."
+
+pub fn trees_log(home: str) -> str { std.path.join(home, "trees.jsonl") }
+pub fn trees_dir(home: str) -> str { std.path.join(home, "trees") }
+pub fn short_name(t: Tree) -> str { base_name(t.id) }
+pub fn work_dir(t: Tree) -> str { if t.inner.is_empty() { t.path.clone() } else { std.path.join(t.path, t.inner) } }
+
+/// A line that makes no sense is left out: one is all a crash can leave.
+pub fn read_trees(text: str) -> Vec<Tree> {
+    let out: Vec<Tree> = []
+    for line in text.lines() {
+        let got: Option<TreeEvent> = try { .Some(std.json.decode<TreeEvent>(line)?) } catch { std.json.Bad { .. } => .None }
+        let .Some(e) = got else { continue }
+        if e.ev == "made" {
+            let k: u64 = 0
+            while k < out.len() { if out[k].id == e.tree { let _ = out.try_remove(k) } else { k += 1 } }
+            out.push(Tree { id: e.tree.clone(), project: e.project.clone(), repo: e.repo.clone(), inner: e.inner.clone(), path: e.path.clone(),
+                branch: e.branch.clone(), into: e.into.clone(), base: e.base.clone(), title: e.title.clone(), harness: e.harness.clone(), used: e.at, commit: e.base.clone() })
+            continue
+        }
+        for t in mut out {
+            if t.id != e.tree { continue }
+            t.used = e.at
+            if !e.commit.is_empty() { t.commit = e.commit.clone() }
+            if e.ev == "merged" { t.merged = e.commit.clone() }
+            if e.ev == "committed" { t.merged = "" }
+            if e.ev == "remade" { t.ready = ""; t.trouble = "" }
+            if e.ev == "setup" {
+                t.ready = if e.text.is_empty() { e.ran.clone() } else { "" }
+                t.trouble = if !e.text.is_empty() { "The project's setup command failed there: ${e.text}" }
+                    else if e.spilled.is_empty() { "" } else { "The setup command left files that git does not ignore, so they are in this commit: ${e.spilled}." }
+            }
+            if e.ev == "pruned" || e.ev == "discarded" { t.gone = e.ev.clone() }
+        }
+    }
+    out
+}
+
+pub fn all_trees(home: str) -> Vec<Tree> needs { std.sys.Fs } { read_trees(read_or_empty(trees_log(home))) }
+
+/// Adds `e` to the log, on disk before it returns.
+priv fn note(home: str, e: TreeEvent) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let all = e.clone()
+    all.at = wall_seconds()
+    try {
+        let fd = std.sys.Fs.open(trees_log(home), .Append)?
+        let wrote = try { std.sys.Fs.write_all(fd, "${std.json.encode(all)}\n")?; std.sys.Fs.sync(fd, .Ordered)? }
+        std.sys.Fs.close_quiet(move fd)
+        wrote?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// A name for a branch and a folder: lowercase letters, digits and single dashes.
+pub fn tree_slug(title: str) -> str {
+    let out = ""
+    let low = title.lower()
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { out.push(low[i..i + 1]) }
+        else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+        if out.len() >= 40 { break }
+    }
+    while out.ends_with("-") { out = out[0..out.len() - 1].clone() }
+    if out.is_empty() { "work" } else { out }
+}
+
+/// What the config says for the project in `dir`: `project.<folder>.<field>` before
+/// `project.<name>.<field>`.
+pub fn project_value(config: str, dir: str, field: str) -> str {
+    let mine = config_value(config, "project.$dir.$field")
+    if mine.is_empty() { config_value(config, "project.${base_name(dir)}.$field") } else { mine }
+}
+
+/// The config key for `field` of the project in `dir`, by folder where the name is not enough.
+pub fn project_line(dir: str, others: Vec<str>, field: str) -> str {
+    let key = project_key(dir, others)
+    "${key[0..key.len() - 5]}$field"
+}
+
+pub fn wants_trees(config: str, dir: str) -> bool {
+    let here = project_value(config, dir, "worktrees")
+    (if here.is_empty() { config_value(config, "worktrees") } else { here }) != "off"
+}
+
+/// Whether `dir` is in a git repository.
+pub fn in_git(dir: str) -> bool needs { std.sys.Fs } {
+    let at = dir.clone()
+    loop {
+        if std.sys.Fs.exists(std.path.join(at, ".git")) ?? false { return true }
+        let name = base_name(at)
+        if name == at || at.len() <= name.len() + 1 { return false }
+        at = at[0..at.len() - name.len() - 1].clone()
+    }
+}
+
+/// Runs git as the person, so that commits are theirs; as Orchex where git does not know them. Their
+/// hooks and signing stay out of it, as those may stop to ask.
+priv fn git_run(dir: str, args: Vec<str>) -> Ran needs { std.sys.Env, std.sys.Process } {
+    let env = plain_env()
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env.push("GIT_EDITOR=true")
+    if !run_in(dir, "git", ["config", "user.email"], env, false).ok {
+        for kv in ["GIT_AUTHOR_NAME=Orchex", "GIT_AUTHOR_EMAIL=orchex@localhost", "GIT_COMMITTER_NAME=Orchex", "GIT_COMMITTER_EMAIL=orchex@localhost"] { env.push(kv.clone()) }
+    }
+    let all: Vec<str> = ["-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", "-c", "commit.gpgSign=false", "-c", "rebase.autoStash=false", "-c", "rebase.updateRefs=false", "-c", "core.quotePath=false"]
+    for a in args { all.push(a.clone()) }
+    run_in(dir, "git", all, env, false)
+}
+
+priv fn own_git(dir: str, args: Vec<str>) -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
+    let r = git_run(dir, args)
+    if r.ok { .Ok(r.out.trim().clone()) } else { .Err("git ${args[0]} failed: ${tail(std.text.concat(r.out, r.err).trim(), 800)}") }
+}
+
+/// What git prints, or nothing when it fails.
+priv fn git_text(dir: str, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } {
+    if own_git(dir, args) is .Ok(text) { text } else { "" }
+}
+
+priv fn commit_at(dir: str, name: str) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    if own_git(dir, ["rev-parse", "--verify", "-q", "$name^{commit}"]) is .Ok(c) { .Some(c) } else { .None }
+}
+
+priv fn is_behind(dir: str, old: str, new: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    git_run(dir, ["merge-base", "--is-ancestor", old.clone(), new.clone()]).ok
+}
+
+priv fn head_ref(branch: str) -> str { "refs/heads/$branch" }
+
+/// Finds or makes the worktree for session `sid` and prints where its agent should start. The
+/// session's shell runs this first, so a big checkout holds up nothing but that session.
+pub fn enter_tree(home: str, dir: str, title: str, harness: str, want: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock }
+{
+    let sid = (std.text.parse_u64(std.sys.Env.var("ORCHEX_SESSION") ?? "") ?? 0).to_u32()
+    match open_tree(home, sid, dir, title, harness, want) {
+        .Ok(t) => {
+            let _ = call_daemon(home, sid, Call { op: "tree", text: t.id.clone() })
+            std.sys.Stdio.eprintln("This session works in its own worktree, on branch ${t.branch}.")
+            say("${work_dir(t)}\n")
+            0
+        }
+        .Err(why) => { std.sys.Stdio.eprintln("This session could not get its own worktree: $why"); 1 }
+    }
+}
+
+priv fn open_tree(home: str, sid: u32, dir: str, title: str, harness: str, want: str) -> Result<Tree, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let known = all_trees(home)
+    let old: Option<Tree> = .None
+    for t in known { if t.id == want { old = .Some(t.clone()) } }
+    if !want.is_empty() && old is .None { return .Err("there is no worktree $want") }
+    if old is .Some(t) {
+        if t.gone.is_empty() {
+            // Its folder may have been deleted by hand; the branch still has the work.
+            let gone = !is_dir(t.path)
+            if gone && own_git(t.repo, ["worktree", "add", "--force", t.path.clone(), t.branch.clone()]) is .Err(why) { return .Err(why) }
+            let _ = note(home, TreeEvent { ev: if gone { "remade" } else { "opened" }, tree: t.id.clone(), sid })
+            return .Ok(t.clone())
+        }
+    }
+    let .Ok(repo) = own_git(dir, ["rev-parse", "--show-toplevel"]) else { return .Err("${base_name(dir)} is not a git project") }
+    let .Ok(inner) = own_git(dir, ["rev-parse", "--show-prefix"]) else { return .Err("git does not know this folder") }
+    let .Some(base) = commit_at(repo, "HEAD") else { return .Err("${base_name(dir)} has no commit yet to start from. Make a first commit there") }
+    let into = git_text(repo, ["symbolic-ref", "--short", "-q", "HEAD"])
+    let group = base_name(dir)
+    let slug = tree_slug(title)
+    let why = ""
+    for n in 1..200u64 {
+        let id = if old is .Some(t) { t.id.clone() } else { "$group/$slug${if n == 1 { "" } else { "-$n" }}" }
+        let path = std.path.join(trees_dir(home), id)
+        let branch = "orchex/${base_name(id)}"
+        if old is .None {
+            let used = std.sys.Fs.exists(path) ?? false
+            for t in known { if t.id == id { used = true } }
+            if used || commit_at(repo, head_ref(branch)) is .Some(_) { continue }
+        }
+        let t = Tree { id, project: dir.clone(), repo: repo.clone(), inner: inner.clone(), path, branch, into: into.clone(), base: base.clone(), title: title.clone(), harness: harness.clone(), used: 0 }
+        match own_git(repo, ["worktree", "add", "--force", "-b", t.branch.clone(), t.path.clone(), base.clone()]) {
+            .Ok(_) => {
+                let made = TreeEvent { ev: "made", tree: t.id.clone(), sid, project: dir.clone(), repo: repo.clone(), inner: inner.clone(), path: t.path.clone(),
+                    branch: t.branch.clone(), title: title.clone(), harness: harness.clone(), into: into.clone(), base: base.clone() }
+                if note(home, made) { return .Ok(t) }
+                // One nobody has a record of is how they get lost.
+                remove_worktree(repo, t.path)
+                let _ = own_git(repo, ["update-ref", "-d", head_ref(t.branch), base.clone()])
+                return .Err("could not write to $home")
+            }
+            // Another session may have taken the name, or be making its own right now.
+            .Err(said) => { why = said; if n >= 10 { break }; std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000 }) }
+        }
+    }
+    .Err(why)
+}
+
+/// The files git has in conflict there.
+priv fn conflicted(path: str) -> Vec<str> needs { std.sys.Env, std.sys.Process } {
+    let out: Vec<str> = []
+    if own_git(path, ["diff", "--name-only", "--diff-filter=U"]) is .Ok(text) { for l in text.lines() { if !l.is_empty() { out.push(l.clone()) } } }
+    out
+}
+
+/// What of git's own work is unfinished there: `merge`, `rebase` or nothing.
+priv fn half_done(path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    for (name, what) in [("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("MERGE_HEAD", "merge")] {
+        if own_git(path, ["rev-parse", "--git-path", name.clone()]) is .Ok(p) && (std.sys.Fs.exists(if p.starts_with("/") { p } else { std.path.join(path, p) }) ?? false) { return what.clone() }
+    }
+    ""
+}
+
+priv fn is_dirty(path: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    if own_git(path, ["status", "--porcelain"]) is .Ok(s) { !s.is_empty() } else { true }
+}
+
+/// Commits what is left in worktree `t`, and answers the commit it is at or why that can't be done.
+priv fn commit_left(home: str, t: Tree) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !is_dir(t.path) { return .Err("its folder is gone; the branch ${t.branch} has what was committed") }
+    let on = git_text(t.path, ["symbolic-ref", "--short", "-q", "HEAD"])
+    if on != t.branch { return .Err("the agent left it on ${if on.is_empty() { "no branch" } else { "branch $on" }} instead of ${t.branch}, so nothing was committed") }
+    let doing = half_done(t.path)
+    if doing == "rebase" { return .Err("it is in the middle of a rebase, so nothing was committed") }
+    let left: Vec<str> = []
+    for f in conflicted(t.path) { if read_or_empty(std.path.join(t.path, f)).contains("<<<<<<< ") { left.push(f.clone()) } }
+    if left.len() > 0 { return .Err("there are still conflicts in ${std.text.join(left, ", ")}, so nothing was committed") }
+    if doing == "merge" || is_dirty(t.path) {
+        if own_git(t.path, ["add", "-A"]) is .Err(why) { return .Err(why) }
+        let args: Vec<str> = if doing == "merge" { ["commit", "-q", "--no-edit"] } else { ["commit", "-q", "-m", t.title.clone()] }
+        if own_git(t.path, args) is .Err(why) { return .Err(why) }
+    }
+    let .Some(head) = commit_at(t.path, "HEAD") else { return .Err("git can't read its commit") }
+    if head != t.commit { let _ = note(home, TreeEvent { ev: "committed", tree: t.id.clone(), commit: head.clone() }) }
+    .Ok(head)
+}
+
+priv fn plural(n: u64, what: str) -> str { "$n $what${if n == 1 { "" } else { "s" }}" }
+
+/// Where `t` is merged into, as git knows it.
+priv fn target(t: Tree) -> str { if t.into.is_empty() { t.base.clone() } else { head_ref(t.into) } }
+
+priv fn ahead_of(t: Tree) -> u64 needs { std.sys.Env, std.sys.Process } {
+    std.text.parse_u64(git_text(t.repo, ["rev-list", "--count", "${target(t)}..${head_ref(t.branch)}"])) ?? 0
+}
+
+/// What the branch has that its target does not.
+priv fn summary(t: Tree) -> str needs { std.sys.Env, std.sys.Process } {
+    let n = ahead_of(t)
+    if n == 0 { return "Nothing new on branch ${t.branch}." }
+    let range = "${target(t)}...${head_ref(t.branch)}"
+    let names = git_text(t.repo, ["diff", "--name-only", range.clone()])
+    let files: Vec<str> = []
+    let more = ""
+    for l in names.lines() { if files.len() < 8 { if !l.is_empty() { files.push(l.clone()) } } else { more = ", ..." } }
+    let stat = git_text(t.repo, ["diff", "--shortstat", range])
+    "On branch ${t.branch}, not merged: ${plural(n, "commit")}, ${stat.trim()} (${std.text.join(files, ", ")}$more). To merge it the person types: ::merge ${short_name(t)}, or in a shell: orchex merge ${short_name(t)}"
+}
+
+/// Commits what session `sid` left in its worktree and tells the daemon what the branch has now.
+pub fn seal_tree(home: str, id: str, sid: u32) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    for t in all_trees(home) {
+        if t.id != id || !t.gone.is_empty() { continue }
+        let text = match commit_left(home, t) { .Ok(_) => summary(t), .Err(why) => "Its worktree ${t.id}: $why." }
+        if !t.trouble.is_empty() { text.push("\n${t.trouble}") }
+        let _ = call_daemon(home, sid, Call { op: "tree_sealed", text })
+    }
+}
+
+/// The open session in each worktree, as the daemon has them: worktree, session, status.
+priv fn open_sessions(home: str) -> Option<Vec<(str, str, str)>> needs { std.sys.Unix, std.sys.Net } {
+    let out: Vec<(str, str, str)> = []
+    match call_daemon(home, 0, Call { op: "tree_sessions" }) {
+        .Ok(text) => {
+            for l in text.lines() {
+                let parts: Vec<str> = []
+                for p in l.split("\t") { parts.push(p.clone()) }
+                if parts.len() == 3 { out.push((parts[0].clone(), parts[1].clone(), parts[2].clone())) }
+            }
+            .Some(out)
+        }
+        // Nobody works anywhere then. An older one that does not know can't have put a session in one.
+        .Err(_) => .Some(out)
+    }
+}
+
+priv fn session_in(open: Vec<(str, str, str)>, id: str) -> Option<(str, str)> {
+    for (tree, sid, status) in open { if tree == id { return .Some((sid.clone(), status.clone())) } }
+    .None
+}
+
+/// Whether the branch would go into its target now.
+priv fn fits(t: Tree) -> str needs { std.sys.Env, std.sys.Process } {
+    let r = git_run(t.repo, ["merge-tree", "--write-tree", "--name-only", target(t), head_ref(t.branch)])
+    if r.ok { "merges cleanly" } else if r.out.trim().is_empty() { "can't tell if it merges" } else { "CONFLICTS with ${t.into}" }
+}
+
+priv fn tree_line(t: Tree, open: Vec<(str, str, str)>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let who = if session_in(open, t.id) is .Some((sid, status)) { "session $sid $status" } else { "no session" }
+    if !is_dir(t.repo) { return "${t.id}  $who  its project is gone from ${t.repo}" }
+    if commit_at(t.repo, head_ref(t.branch)) is .None { return "${t.id}  $who  its branch ${t.branch} is gone; it was at ${t.commit}" }
+    let n = ahead_of(t)
+    let state = if !is_dir(t.path) { "folder gone" } else if !half_done(t.path).is_empty() { "in the middle of a ${half_done(t.path)}" } else if is_dirty(t.path) { "uncommitted changes" } else { "clean" }
+    "${t.id}  $who  ${t.branch}  $n ahead of ${if t.into.is_empty() { "its start" } else { t.into }}  $state  ${if n > 0 { fits(t) } else if t.merged.is_empty() { "nothing to merge" } else { "merged" }}"
+}
+
+pub fn list_trees(home: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net } {
+    let trees = all_trees(home)
+    let open = open_sessions(home) ?? []
+    let out = ""
+    for t in trees { if t.gone.is_empty() { out.push(tree_line(t, open)); out.push("\n") } }
+    // Nothing under that folder is ever left out, whoever put it there.
+    for group in list_or_none(trees_dir(home)) {
+        for e in list_or_none(std.path.join(trees_dir(home), group.name)) {
+            let known = false
+            for t in trees { if t.gone.is_empty() && t.id == "${group.name}/${e.name}" { known = true } }
+            if !known && e.name != ".DS_Store" { out.push("${group.name}/${e.name}  not in the log; look in ${trees_dir(home)}/${group.name}/${e.name}\n") }
+        }
+    }
+    if out.is_empty() { "No worktrees.\n" } else { out }
+}
+
+/// The worktree `name` means: its name, its session's number, or part of its title.
+priv fn find_tree(trees: Vec<Tree>, open: Vec<(str, str, str)>, name: str) -> Result<Tree, str> {
+    let hits: Vec<Tree> = []
+    for pass in 0..3u64 {
+        for t in trees {
+            if !t.gone.is_empty() { continue }
+            let sid = if session_in(open, t.id) is .Some((n, _)) { n } else { "" }
+            let yes = if pass == 0 { t.id == name || t.branch == name } else if pass == 1 { short_name(t) == name || sid == name } else { short_name(t).contains(tree_slug(name)) }
+            if yes { hits.push(t.clone()) }
+        }
+        if hits.len() > 0 { break }
+    }
+    if hits.len() == 1 { return .Ok(hits[0].clone()) }
+    if hits.len() == 0 { return .Err("no worktree is called $name; orchex worktrees lists them") }
+    let names: Vec<str> = []
+    for t in hits { names.push(t.id.clone()) }
+    .Err("$name could be ${std.text.join(names, " or ")}")
+}
+
+/// One place where two sides disagree.
+@derive(Eq, Show)
+pub struct Clash { pub line: u64, pub first: str, pub second: str }
+
+/// The conflicts git marked in a file's text.
+pub fn clashes(text: str) -> Vec<Clash> {
+    let out: Vec<Clash> = []
+    let side: u64 = 0
+    let n: u64 = 0
+    for l in text.lines() {
+        n += 1
+        if l.starts_with("<<<<<<< ") { side = 1; out.push(Clash { line: n, first: "", second: "" }); continue }
+        if side == 0 { continue }
+        if l.starts_with("||||||| ") { side = 2; continue }
+        if l == "=======" { side = 3; continue }
+        if l.starts_with(">>>>>>> ") { side = 0; continue }
+        let at = out.len() - 1
+        if side == 1 { out[at].first.push("$l\n") }
+        if side == 3 { out[at].second.push("$l\n") }
+    }
+    out
+}
+
+priv fn some_lines(text: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for l in text.lines() { n += 1; if n <= 8 { out.push("      $l\n") } }
+    if n == 0 { "      (nothing)\n" } else if n > 8 { "$out      ... ${n - 8} more\n" } else { out }
+}
+
+/// The conflicts there for a person: each file, and what both sides have. `theirs_first` is whether
+/// git names the target's side first, as it does in a rebase.
+priv fn show_clashes(path: str, files: Vec<str>, into: str, theirs_first: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let out = ""
+    for f in files {
+        out.push("\n  $f\n")
+        let found = clashes(read_or_empty(std.path.join(path, f)))
+        if found.len() == 0 {
+            let code = git_text(path, ["status", "--porcelain", "--", f.clone()])
+            out.push(if code.starts_with("DU") || code.starts_with("UD") { "    one side deleted it and the other changed it\n" } else { "    it can't be shown as text\n" })
+        }
+        for i in 0..std.num.min(found.len(), 3) {
+            let c = found[i].clone()
+            out.push("    around line ${c.line}, $into has:\n${some_lines(if theirs_first { c.first } else { c.second })}    the session has:\n${some_lines(if theirs_first { c.second } else { c.first })}")
+        }
+        if found.len() > 3 { out.push("    and ${found.len() - 3} more places\n") }
+    }
+    out
+}
+
+/// Why a merge stopped: the step, and what happened.
+pub struct Stopped { pub step: str, pub why: str, pub conflict: bool = false }
+
+/// Brings worktree `t` up to its target, tests it and moves the target to it. Until that last step
+/// the target is untouched, and when one fails the branch goes back to where it was.
+priv fn merge_tree(home: str, t: Tree, check: str) -> Result<str, Stopped>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock }
+{
+    if session_in(open_sessions(home) ?? [], t.id) is .Some((sid, status)) && status != "idle" && status != "exited" {
+        return .Err(Stopped { step: "check", why: "session $sid is still $status there" })
+    }
+    if t.into.is_empty() { return .Err(Stopped { step: "check", why: "the project was on no branch when this began, so there is none to merge into" }) }
+    if !is_dir(t.path) { return .Err(Stopped { step: "check", why: "its folder is gone; open a session there again, or use git with the branch ${t.branch}" }) }
+    if !half_done(t.path).is_empty() { return .Err(Stopped { step: "check", why: "it is in the middle of a ${half_done(t.path)}" }) }
+    if is_dirty(t.path) { return .Err(Stopped { step: "check", why: "it has changes that are not committed" }) }
+    let on = git_text(t.path, ["symbolic-ref", "--short", "-q", "HEAD"])
+    if on != t.branch { return .Err(Stopped { step: "check", why: "it is not on its branch ${t.branch}" }) }
+    let .Some(old) = commit_at(t.path, "HEAD") else { return .Err(Stopped { step: "check", why: "git can't read its commit" }) }
+    let .Some(base) = commit_at(t.repo, head_ref(t.into)) else { return .Err(Stopped { step: "check", why: "there is no branch ${t.into} any more" }) }
+    if is_behind(t.repo, old, base) { return .Err(Stopped { step: "check", why: "there is nothing new to merge" }) }
+
+    if !is_behind(t.repo, base, old) {
+        // A rebase would undo a merge that settled conflicts and bring them back.
+        let knots = git_text(t.path, ["rev-list", "--merges", "$base..HEAD"])
+        let rebase = knots.is_empty()
+        let moved = if rebase { own_git(t.path, ["rebase", "-q", base.clone()]) } else { own_git(t.path, ["merge", "-q", "--no-edit", head_ref(t.into)]) }
+        if moved is .Err(why) {
+            let files = conflicted(t.path)
+            let text = if files.len() > 0 { "${plural(files.len(), "file")} in conflict with ${t.into}:\n${show_clashes(t.path, files, t.into, rebase)}" } else { why }
+            let back = own_git(t.path, [if rebase { "rebase" } else { "merge" }, "--abort"])
+            if files.len() > 0 && back is .Err(w) { text.push("\n  The branch could not be put back: $w\n") }
+            return .Err(Stopped { step: if rebase { "rebase" } else { "update" }, why: text, conflict: files.len() > 0 })
+        }
+    }
+    let .Some(new) = commit_at(t.path, "HEAD") else { return .Err(Stopped { step: "rebase", why: "git can't read its commit" }) }
+    if check != "none" {
+        say("  testing: $check\n")
+        let r = run_in(work_dir(t), "/bin/sh", ["-c", check.clone()], plain_env(), false)
+        if !r.ok { return .Err(Stopped { step: "test", why: "${put_back(t, old)}$check failed:\n${last_lines(std.text.concat(r.out, r.err), 25)}" }) }
+    }
+    // Where the target is checked out, its files have to move too; git refuses if that would lose
+    // changes there, or if the target has moved on.
+    let at = ""
+    let here = ""
+    for l in (git_text(t.repo, ["worktree", "list", "--porcelain"])).lines() {
+        if l.starts_with("worktree ") { here = l[9..l.len()].clone() }
+        if l == "branch ${head_ref(t.into)}" { at = here.clone() }
+    }
+    let done = if at.is_empty() { own_git(t.repo, ["update-ref", head_ref(t.into), new.clone(), base.clone()]) } else { own_git(at, ["merge", "-q", "--ff-only", new.clone()]) }
+    if done is .Err(why) { return .Err(Stopped { step: "merge", why: "${put_back(t, old)}$why" }) }
+    let tested = if check == "none" { "none" } else { "passed: $check" }
+    let logged = note(home, TreeEvent { ev: "merged", tree: t.id.clone(), branch: t.branch.clone(), into: t.into.clone(), base, commit: new.clone(), tested })
+    .Ok("merged into ${t.into}, which is now ${new[0..12]}; test ${if check == "none" { "not run, none is set" } else { "passed" }}${if logged { "" } else { ". The log could not be written" }}")
+}
+
+/// Puts the branch back where it was before a merge began. Says so only if it can't.
+priv fn put_back(t: Tree, old: str) -> str needs { std.sys.Env, std.sys.Process } {
+    if own_git(t.path, ["reset", "-q", "--keep", old.clone()]) is .Err(_) { "(The branch stays rebased; it was at $old.) " } else { "" }
+}
+
+/// A line the person types, or nothing where there is no person.
+priv fn ask_line(question: str) -> Option<str> needs { std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(0) { return .None }
+    say(question)
+    let got = std.bytes.Bytes.new()
+    while !(got.to_str() ?? "").contains("\n") { if (std.sys.Stdio.read_in(mut got) ?? 0) == 0 { return .None } }
+    .Some((got.to_str() ?? "").trim().clone())
+}
+
+priv fn key_for(home: str, dir: str, field: str) -> str needs { std.sys.Fs } {
+    let others: Vec<str> = []
+    for l in read_or_empty(std.path.join(home, "projects")).lines() { others.push(l.clone()) }
+    project_line(dir, others, field)
+}
+
+/// The project's test command, asked for when there is none yet and kept.
+priv fn test_for(home: str, t: Tree) -> Result<str, str> needs { std.sys.Fs, std.sys.Stdio } {
+    let path = std.path.join(home, "config")
+    let set = project_value(read_or_empty(path), t.project, "test")
+    if !set.is_empty() { return .Ok(set) }
+    let key = key_for(home, t.project, "test")
+    let .Some(said) = ask_line("${base_name(t.project)} has no test command. Without one a merge can break it unseen.\nType the command, such as npm test, or none to merge untested: ") else {
+        return .Err("${base_name(t.project)} has no test command. Put one in $path: $key = npm test, or none to merge untested")
+    }
+    if said.is_empty() || said.contains("\n") { return .Err("no test command was given") }
+    if !save_text(path, set_config(read_or_empty(path), [(key, said.clone())])) { return .Err("could not write $path") }
+    .Ok(said)
+}
+
+/// Merges one after the other, each tested on top of those before it. One that fails changes nothing,
+/// so the rest go on.
+priv fn merge_all(home: str, names: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock }
+{
+    let trees = all_trees(home)
+    let open = open_sessions(home) ?? []
+    let queue: Vec<Tree> = []
+    let all = names.len() == 1 && names[0] == "--all"
+    if all { for t in trees { if t.gone.is_empty() && is_dir(t.repo) && ahead_of(t) > 0 { queue.push(t.clone()) } } }
+    else { for name in names { match find_tree(trees, open, name) { .Ok(t) => queue.push(t), .Err(why) => { std.sys.Stdio.eprintln("orchex merge: $why. Nothing was merged."); return 1 } } } }
+    if queue.len() == 0 { say("Nothing to merge.\n"); return 0 }
+    let tests: Vec<str> = []
+    for t in queue { match test_for(home, t) { .Ok(c) => tests.push(c), .Err(why) => { std.sys.Stdio.eprintln("orchex merge: $why. Nothing was merged."); return 1 } } }
+    let good: u64 = 0
+    let clashed: Vec<Tree> = []
+    for i in 0..queue.len() {
+        let t = queue[i].clone()
+        say("${t.id}\n")
+        match merge_tree(home, t, tests[i]) {
+            .Ok(text) => { good += 1; say("  $text\n") }
+            .Err(s) => {
+                let _ = note(home, TreeEvent { ev: "refused", tree: t.id.clone(), branch: t.branch.clone(), into: t.into.clone(), base: commit_at(t.repo, target(t)) ?? "", tested: if s.step == "test" { "failed: ${tests[i]}" } else { "" }, text: "${s.step}: ${tail(s.why, 2000)}" })
+                say("  NOT merged, it stopped at the ${s.step} step: ${s.why.trim()}\n")
+                if s.conflict { clashed.push(t) }
+            }
+        }
+    }
+    if queue.len() > 1 { say("\n$good of ${queue.len()} merged.\n") }
+    for t in clashed {
+        say("\nTo have the session of ${short_name(t)} sort out its conflicts: orchex resolve ${short_name(t)}\n")
+        if ask_line("Start that now? [y/N] ") is .Some(a) && (a == "y" || a == "yes") {
+            match resolve_tree(home, t) { .Ok(text) => say("$text\n"), .Err(why) => std.sys.Stdio.eprintln("orchex resolve: $why") }
+        }
+    }
+    if good == queue.len() { 0 } else { 1 }
+}
+
+/// Puts the conflicts into the worktree and has its session settle them. Nobody but an agent or the
+/// person ever decides one.
+priv fn resolve_tree(home: str, t: Tree) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    if session_in(open_sessions(home) ?? [], t.id) is .Some((sid, status)) && status != "idle" && status != "exited" { return .Err("session $sid is still $status there") }
+    if t.into.is_empty() || !is_dir(t.path) { return .Err("it has no folder or no branch to merge into") }
+    let again = half_done(t.path) == "merge"
+    if !again {
+        if !half_done(t.path).is_empty() || is_dirty(t.path) { return .Err("it has changes that are not committed") }
+        if own_git(t.path, ["merge", "-q", "--no-edit", head_ref(t.into)]) is .Ok(_) {
+            let _ = commit_left(home, t)
+            return .Ok("There is no conflict any more. Merge it with: orchex merge ${short_name(t)}")
+        }
+    }
+    let files = conflicted(t.path)
+    if files.len() == 0 { let _ = own_git(t.path, ["merge", "--abort"]); return .Err("git could not merge ${t.into} into it") }
+    let task = "While you worked, ${t.into} changed the same places as you. ${t.into} is being merged into your branch ${t.branch}, and these files are in conflict: ${std.text.join(files, ", ")}.\n\nEdit them so that what both sides wanted still works, and no conflict markers are left. git log and git diff show what the other side did. Do not commit, merge or rebase: that happens by itself when you finish. Say what you kept from each side."
+    let _ = note(home, TreeEvent { ev: "resolving", tree: t.id.clone(), base: commit_at(t.repo, head_ref(t.into)) ?? "" })
+    match call_daemon(home, 0, Call { op: "tree_resolve", project: t.project.clone(), title: t.id.clone(), text: task }) {
+        .Ok(text) => .Ok(text)
+        .Err(why) => { if !again { let _ = own_git(t.path, ["merge", "--abort"]) }; .Err("$why. The worktree is as it was.") }
+    }
+}
+
+/// Everything in the worktree, committed or not, as one commit that a ref of its own keeps.
+priv fn keep_all(t: Tree, now: u64) -> Result<str, str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let tip = commit_at(t.repo, head_ref(t.branch)) ?? ""
+    let commit = tip.clone()
+    if is_dir(t.path) {
+        let .Some(head) = commit_at(t.path, "HEAD") else { return .Err("git can't read its commit") }
+        // A branch it was taken off is kept as a parent too.
+        commit = head.clone()
+        if is_dirty(t.path) || head != tip {
+            let tree = match snapshot(t.path) { .Ok(x) => x, .Err(why) => return .Err(why) }
+            let args: Vec<str> = ["commit-tree", tree, "-p", head.clone(), "-m", "${t.title}, as it was when discarded"]
+            if !tip.is_empty() && tip != head { args.push("-p"); args.push(tip) }
+            commit = match own_git(t.path, args) { .Ok(c) => c, .Err(why) => return .Err(why) }
+        }
+    }
+    if commit.is_empty() { return .Err("neither its folder nor its branch is there any more") }
+    match own_git(t.repo, ["update-ref", "refs/orchex/discarded/${t.id}/$now", commit.clone()]) { .Ok(_) => .Ok(commit), .Err(why) => .Err(why) }
+}
+
+priv fn drop_tree(t: Tree) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    remove_worktree(t.repo, t.path)
+    if own_git(t.repo, ["update-ref", "-d", head_ref(t.branch)]) is .Err(why) && commit_at(t.repo, head_ref(t.branch)) is .Some(_) { return " Its branch is still there: $why" }
+    if is_dir(t.path) { " Its folder could not be removed: ${t.path}" } else { "" }
+}
+
+priv fn discard_tree(home: str, t: Tree) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    if session_in(open_sessions(home) ?? [], t.id) is .Some((sid, status)) {
+        if status != "idle" && status != "exited" { return .Err("session $sid is still $status there. Close it first") }
+        if call_daemon(home, 0, Call { op: "tree_close", text: t.id.clone() }) is .Err(why) { return .Err(why) }
+    }
+    let commit = match keep_all(t, wall_seconds()) { .Ok(c) => c, .Err(why) => return .Err("$why. Nothing was removed") }
+    if !note(home, TreeEvent { ev: "discarded", tree: t.id.clone(), branch: t.branch.clone(), commit: commit.clone() }) { return .Err("could not write the log. Nothing was removed") }
+    .Ok("Discarded ${t.id}. Everything in it was kept as commit $commit; to have it back: git branch ${short_name(t)} $commit${drop_tree(t)}")
+}
+
+/// Removes the worktrees whose work is merged and whose session is closed. Every other one stays, and
+/// what is not committed there is committed.
+priv fn prune_trees(home: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let open = open_sessions(home) ?? []
+    let out = ""
+    for t in all_trees(home) {
+        if !t.gone.is_empty() { continue }
+        if session_in(open, t.id) is .Some((sid, _)) { out.push("kept     ${t.id}: session $sid is open\n"); continue }
+        if !is_dir(t.repo) { out.push("kept     ${t.id}: its project is gone from ${t.repo}\n"); continue }
+        if is_dir(t.path) && commit_left(home, t) is .Err(why) { out.push("kept     ${t.id}: $why\n"); continue }
+        let .Some(tip) = commit_at(t.repo, head_ref(t.branch)) else { out.push("kept     ${t.id}: its branch is gone\n"); continue }
+        if !is_behind(t.repo, tip, target(t)) { out.push("kept     ${t.id}: ${plural(ahead_of(t), "commit")} not merged, on ${t.branch}\n"); continue }
+        let extra: Vec<str> = []
+        for l in (git_text(t.path, ["status", "--porcelain", "--ignored"])).lines() { if l.starts_with("!! ") && extra.len() < 6 { extra.push(l[3..l.len()].clone()) } }
+        if !note(home, TreeEvent { ev: "pruned", tree: t.id.clone(), branch: t.branch.clone(), commit: tip }) { return "${out}The log could not be written, so nothing more was removed.\n" }
+        out.push("removed  ${t.id}: all of it is in ${if t.into.is_empty() { "its start" } else { t.into }}${if extra.len() > 0 { "; files git ignores went with it: ${std.text.join(extra, ", ")}" } else { "" }}${drop_tree(t)}\n")
+    }
+    if out.is_empty() { "No worktrees.\n" } else { out }
+}
+
+priv fn show_tree(home: str, t: Tree) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net } {
+    let out = "${tree_line(t, open_sessions(home) ?? [])}\n\n${t.title}\nfolder  ${t.path}\n"
+    if is_dir(t.repo) { out.push("\n${git_text(t.repo, ["log", "--oneline", "-20", "${target(t)}..${head_ref(t.branch)}"])}\n${git_text(t.repo, ["diff", "--stat", "${target(t)}...${head_ref(t.branch)}"])}\n") }
+    out.push("\n")
+    for line in read_or_empty(trees_log(home)).lines() {
+        let got: Option<TreeEvent> = try { .Some(std.json.decode<TreeEvent>(line)?) } catch { std.json.Bad { .. } => .None }
+        if got is .Some(e) && e.tree == t.id { out.push("${e.ev}${if e.commit.is_empty() { "" } else { "  ${e.commit}" }}${if e.tested.is_empty() { "" } else { "  test ${e.tested}" }}${if e.text.is_empty() { "" } else { "  ${one_line(e.text)}" }}\n") }
+    }
+    out
+}
+
+/// `orchex worktrees`, `merge`, `resolve` and `discard`.
+pub fn tree_command(home: str, what: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock }
+{
+    let names: Vec<str> = []
+    for i in 1..1000u64 { if std.sys.Env.arg(i) is .Some(a) { names.push(a) } else { break } }
+    let role = std.sys.Env.var("ORCHEX_ROLE") ?? ""
+    let looks = what == "worktrees" && !(names.len() == 1 && names[0] == "prune")
+    if !looks && (role == "agent" || role == "conductor") { std.sys.Stdio.eprintln("orchex: only the person can do that. Give them the command."); return 1 }
+    if what == "worktrees" && names.len() == 0 { say(list_trees(home)); return 0 }
+    if what == "worktrees" && names[0] == "prune" { say(prune_trees(home)); return 0 }
+    if names.len() == 0 { std.sys.Stdio.eprintln("orchex $what: which one? orchex worktrees lists them"); return 1 }
+    if what == "merge" { return merge_all(home, names) }
+    let t = match find_tree(all_trees(home), open_sessions(home) ?? [], names[0]) { .Ok(x) => x, .Err(why) => { std.sys.Stdio.eprintln("orchex $what: $why"); return 1 } }
+    let said: Result<str, str> = if what == "resolve" { resolve_tree(home, t) } else if what == "discard" { discard_tree(home, t) } else { .Ok(show_tree(home, t)) }
+    match said { .Ok(text) => { say("$text\n"); 0 }, .Err(why) => { std.sys.Stdio.eprintln("orchex $what: $why"); 1 } }
+}

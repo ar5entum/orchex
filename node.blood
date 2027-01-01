@@ -1,0 +1,285 @@
+/// `orchex node`: the wrapper around one attempt at a node. It makes the worktree, runs the agent and
+/// the check, commits what changed and tells the daemon. All git work happens here or in the command
+/// line, never in the daemon, which has one thread for every session.
+namespace orchex
+
+/// What the daemon tells a wrapper to run.
+@derive(std.Json)
+pub struct Job {
+    pub swarm: str,
+    pub name: str,
+    pub node: str,
+    pub attempt: u32,
+    pub repo: str,
+    pub base: str,
+    pub given: Vec<Given> = [],
+    pub failed: Vec<str> = [],
+    pub brief: str,
+    pub check: str = "",
+    pub command: str,
+    pub cap: u64,
+}
+
+/// How an attempt went. `why` is empty when it worked.
+@derive(std.Json)
+pub struct Outcome {
+    pub why: str = "",
+    pub commit: str = "",
+    pub text: str = "",
+    pub micros: u64 = 0,
+    pub denials: u64 = 0,
+}
+
+/// What `claude -p --output-format json` prints, as far as it matters here.
+@derive(std.Json)
+priv struct ClaudeResult {
+    is_error: bool = false,
+    result: str = "",
+    subtype: str = "",
+    total_cost_usd: f64 = 0.0,
+    permission_denials: Vec<std.json.Value> = [],
+}
+
+/// The agent's side of an attempt: its reply, or why it failed. A run that does not say what it cost
+/// is taken to have used its whole cap.
+pub fn read_claude(out: str, clean_exit: bool, cap: u64) -> Outcome {
+    let got: Option<ClaudeResult> = try { .Some(std.json.decode<ClaudeResult>(out.trim())?) } catch { std.json.Bad { .. } => .None }
+    let .Some(r) = got else { return Outcome { why: "The agent did not give a result.", text: tail(out.trim(), 1000), micros: cap } }
+    let why = ""
+    if r.is_error || !clean_exit {
+        why = if !r.result.trim().is_empty() { "The agent failed: ${gist(r.result)}" } else { "The agent failed: ${r.subtype}" }
+    }
+    Outcome { why, text: tail(r.result.trim(), RESULT_MAX), micros: to_micros(r.total_cost_usd), denials: r.permission_denials.len() }
+}
+
+/// The shell line that runs an agent. It starts lean, may edit files and look at git, and is refused
+/// anything else that needs a yes. The brief comes from the environment, so nothing in it is shell.
+pub fn node_command(command: str, cap: u64) -> str {
+    "exec $command -p \"$$NODE_BRIEF\" --output-format json --max-budget-usd ${usd(cap)} --permission-mode acceptEdits --strict-mcp-config --tools Read,Edit,Write,Bash --allowedTools 'Bash(git show:*)' 'Bash(git diff:*)' 'Bash(git log:*)' 'Bash(git status:*)'"
+}
+
+/// This process's environment without what is Orchex's own or would point git at another repository.
+priv fn plain_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() { if !k.starts_with("ORCHEX_") && !k.starts_with("GIT_") { out.push("$k=$v") } }
+    out
+}
+
+/// A finished program: whether it exited with 0, and what it printed.
+pub struct Ran { pub ok: bool, pub out: str, pub err: str }
+
+priv fn run_in(dir: str, program: str, args: Vec<str>, env: Vec<str>, show: bool) -> Ran needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(env.clone())
+    // Shown on the session's screen, whose last lines explain a wrapper that dies.
+    if show { cmd.stderr = .Inherit }
+    try {
+        let r = std.sys.Process.run_status(cmd)?
+        Ran { ok: r.status is .Code { code: 0 }, out: r.stdout, err: r.stderr }
+    } catch { e => Ran { ok: false, out: "", err: "$e" } }
+}
+
+/// Runs git in `dir`, answering what it printed or why it failed.
+pub fn git(dir: str, args: Vec<str>) -> Result<str, str> needs { std.sys.Env, std.sys.Process } { git_with(dir, args, []) }
+
+/// The same with `more` in git's environment.
+priv fn git_with(dir: str, args: Vec<str>, more: Vec<str>) -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
+    let env = plain_env()
+    for kv in more { env.push(kv.clone()) }
+    for kv in ["GIT_TERMINAL_PROMPT=0", "GIT_AUTHOR_NAME=Orchex", "GIT_AUTHOR_EMAIL=orchex@localhost", "GIT_COMMITTER_NAME=Orchex", "GIT_COMMITTER_EMAIL=orchex@localhost"] { env.push(kv.clone()) }
+    let all: Vec<str> = ["-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0"]
+    for a in args { all.push(a.clone()) }
+    let r = run_in(dir, "git", all, env, false)
+    if r.ok { .Ok(r.out.trim().clone()) } else { .Err("git ${args[0]} failed: ${tail(r.err.trim(), 500)}") }
+}
+
+/// Removes the worktrees of a swarm's attempts that are over. What to remove comes from the log, so
+/// nothing else under that folder, or anywhere, is touched. What an attempt had not committed is
+/// committed first, and where that fails its folder stays. Answers a `kept` event for each of those.
+pub fn sweep(home: str, id: str) -> Vec<Event> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out: Vec<Event> = []
+    if !is_swarm_id(id) { return out }
+    let log = read_log(read_or_empty(log_path(home, id)))
+    let repo = ""
+    for e in log.events {
+        if e.plan is .Some(p) { repo = p.repo.clone() }
+        if repo.is_empty() || !is_node_key(e.node) || !(e.ev == "done" || e.ev == "failed" || e.ev == "cut") { continue }
+        let path = worktree_path(home, id, e.node, e.attempt)
+        if !(std.sys.Fs.exists(path) ?? false) { continue }
+        let base = ""
+        for s in log.events { if s.ev == "started" && s.node == e.node && s.attempt == e.attempt { base = s.commit.clone() } }
+        match rescue(home, id, repo, path, e, base) {
+            .Ok(commit) => {
+                if !commit.is_empty() { out.push(Event { ev: "kept", node: e.node.clone(), attempt: e.attempt, commit }) }
+                remove_worktree(repo, path)
+            }
+            .Err(why) => out.push(Event { ev: "kept", node: e.node.clone(), attempt: e.attempt, text: "it could not be committed (${gist(why)}), so its folder was left at $path" })
+        }
+    }
+    out
+}
+
+/// Commits what an interrupted attempt has in `path`, in whatever state that is, and gives it the ref
+/// a finished one would have. Empty when there is nothing that is not already in a commit with a ref.
+/// It uses no file of the worktree's own git data, which the interruption may have left locked or broken.
+priv fn rescue(home: str, id: str, repo: str, path: str, e: Event, base: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let name = artifact_ref(id, e.node, e.attempt)
+    if git(repo, ["rev-parse", "--verify", "-q", name.clone()]) is .Ok(c) {
+        // Sealed before it was cut off, or rescued by another sweep: that one tells, unless it died first.
+        return .Ok(if e.commit == c || e.ev == "done" { "" } else { c })
+    }
+    if base.is_empty() { return .Err("the log does not say what it started from") }
+    let data = match git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]) { .Ok(d) => d, .Err(why) => return .Err(why) }
+    let index = std.path.join(swarm_dir(home, id), "${e.node}-${e.attempt}.${std.sys.Process.pid()}.index")
+    let env: Vec<str> = ["GIT_DIR=$data", "GIT_WORK_TREE=$path", "GIT_INDEX_FILE=$index"]
+    let got = rescue_tree(path, base, env)
+    for f in [index.clone(), "$index.lock"] { let _ = try { std.sys.Fs.remove(f)?; true } catch { std.sys.IoError { .. } => false } }
+    let tree = match got { .Ok(t) => t, .Err(why) => return .Err(why) }
+    let parent = base.clone()
+    if git(path, ["rev-parse", "HEAD"]) is .Ok(head) && git(repo, ["merge-base", "--is-ancestor", base.clone(), head.clone()]) is .Ok(_) { parent = head }
+    if parent == base && git(repo, ["rev-parse", "$base^{tree}"]) is .Ok(t) && t == tree { return .Ok("") }
+    let why = if e.ev == "cut" { "Orchex stopped while it ran." } else { e.text.clone() }
+    let message = "orchex $id: ${e.node}, attempt ${e.attempt}, interrupted\n\nWhat was there when it was cut off; nobody checked it. $why"
+    let commit = match git(repo, ["commit-tree", tree, "-p", parent, "-m", message]) { .Ok(c) => c, .Err(w) => return .Err(w) }
+    // Only if there is none yet: another sweep may have been first, and have begun to remove the folder.
+    if git(repo, ["update-ref", name.clone(), commit.clone(), ""]) is .Err(w) {
+        return if git(repo, ["rev-parse", "--verify", "-q", name]) is .Ok(c) { .Ok(c) } else { .Err(w) }
+    }
+    .Ok(commit)
+}
+
+/// Everything in `path` as a git tree, taken until two in a row are the same, because what was
+/// stopped may take a moment to stop writing.
+priv fn rescue_tree(path: str, base: str, env: Vec<str>) -> Result<str, str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if git_with(path, ["read-tree", base.clone()], env) is .Err(why) { return .Err(why) }
+    let last = ""
+    let why = ""
+    for _ in 0..6u64 {
+        // A file that goes away while git reads it fails one try, not all of them.
+        let now = git_with(path, ["add", "-A"], env)
+        if now is .Ok(_) { now = git_with(path, ["write-tree"], env) }
+        match now {
+            .Ok(t) => { why = ""; if t == last { break }; last = t }
+            .Err(w) => why = w
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 300_000_000 })
+    }
+    if !why.is_empty() { return .Err(why) }
+    // Git keeps only the number of a commit for a repository inside this one, not its files.
+    match git_with(path, ["diff-index", "--cached", "--raw", base.clone()], env) {
+        .Ok(text) => { for l in text.lines() { if l.contains(" 160000 ") { return .Err("there is another git repository inside it") } } }
+        .Err(why) => return .Err(why)
+    }
+    .Ok(last)
+}
+
+/// Tells the daemon what a sweep kept. `over` when it was the daemon that asked for the sweep.
+pub fn tell_kept(home: str, id: str, kept: Vec<Event>, over: bool) needs { std.sys.Unix, std.sys.Net } {
+    if kept.len() == 0 && !over { return }
+    let _ = call_daemon(home, 0, Call { op: if over { "swarm_swept" } else { "swarm_kept" }, title: id.clone(), text: std.json.encode(kept) })
+}
+
+priv fn remove_worktree(repo: str, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    // Twice, because a crash can leave git's own lock on it.
+    let _ = git(repo, ["worktree", "remove", "--force", "--force", path.clone()])
+    let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+    // Git keeps a worktree it can't read on its list until the folder is gone.
+    let _ = git(repo, ["worktree", "remove", "--force", "--force", path.clone()])
+}
+
+/// Commits everything in the worktree and gives the commit a ref of its own, so git keeps it. The
+/// commit follows what the agent committed itself, if that still leads back to `base`.
+priv fn seal(j: Job, path: str, tree: str, o: Outcome) -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
+    let parent = j.base.clone()
+    if git(path, ["merge-base", "--is-ancestor", j.base.clone(), "HEAD"]) is .Ok(_) {
+        if git(path, ["rev-parse", "HEAD"]) is .Ok(head) { parent = head }
+    }
+    let about = std.json.encode(Event { ev: if o.why.is_empty() { "done" } else { "failed" }, node: j.node.clone(), attempt: j.attempt,
+        commit: j.base.clone(), given: j.given.clone(), failed: j.failed.clone(), text: if o.why.is_empty() { o.text.clone() } else { o.why.clone() }, micros: o.micros, denials: o.denials })
+    let message = "orchex ${j.swarm}: ${j.node}, attempt ${j.attempt}\n\n$about"
+    let commit = match git(path, ["commit-tree", tree.clone(), "-p", parent, "-m", message]) {
+        .Ok(c) => c
+        .Err(why) => return .Err(why)
+    }
+    match git(path, ["update-ref", artifact_ref(j.swarm, j.node, j.attempt), commit.clone()]) {
+        .Ok(_) => .Ok(commit)
+        .Err(why) => .Err(why)
+    }
+}
+
+/// Everything in the worktree as a git tree, new files included and ignored ones not.
+priv fn snapshot(path: str) -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
+    match git(path, ["add", "-A"]) { .Ok(_) => git(path, ["write-tree"]), .Err(why) => .Err(why) }
+}
+
+priv fn tell(home: str, sid: u32, op: str, text: str) -> Result<str, str> needs { std.sys.Unix, std.sys.Net } {
+    call_daemon(home, sid, Call { op: op.clone(), text: text.clone() })
+}
+
+priv fn attempt(home: str, sid: u32, j: Job, path: str) -> Outcome
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock }
+{
+    // Left behind by attempts that were cut off.
+    tell_kept(home, j.swarm, sweep(home, j.swarm), false)
+    let made: Result<str, str> = .Err("")
+    for _ in 0..3u64 {
+        made = git(j.repo, ["worktree", "add", "--detach", path.clone(), j.base.clone()])
+        if made is .Ok(_) { break }
+        remove_worktree(j.repo, path)
+    }
+    if made is .Err(why) { return Outcome { why } }
+    if tell(home, sid, "node_running", "") is .Err(why) { return Outcome { why } }
+    let config = read_or_empty(std.path.join(home, "config"))
+    let setup = project_value(config, j.repo, "setup")
+    if !setup.is_empty() && setup != "none" {
+        // Before any money is spent, as the agent can't ask anybody to fix it.
+        let why = run_setup(setup, path, j.repo, std.path.join(swarm_dir(home, j.swarm), "${j.node}-${j.attempt}.setup.log"), setup_minutes(config, j.repo))
+        if !why.is_empty() { return Outcome { why: "The project's setup command failed: $why" } }
+    }
+
+    let env = plain_env()
+    env.push("NODE_BRIEF=${node_brief(j.name, j.node, j.brief, j.base, j.given, j.failed)}")
+    let ran = run_in(path, "/bin/sh", ["-c", node_command(j.command, j.cap)], env, true)
+    let o = read_claude(ran.out, ran.ok, j.cap)
+    let _ = tell(home, sid, "node_sealing", "")
+    // Taken before the check, so what the check leaves behind is not part of the result.
+    let tree = match snapshot(path) {
+        .Ok(t) => t
+        .Err(why) => { if o.why.is_empty() { o.why = why }; return o }
+    }
+    if o.why.is_empty() && !j.check.is_empty() {
+        let c = run_in(path, "/bin/sh", ["-c", j.check.clone()], plain_env(), false)
+        if !c.ok { o.why = "Its check failed: ${tail(std.text.concat(c.out, c.err).trim(), 1000)}" }
+    } else if o.why.is_empty() && o.denials > 0 {
+        o.why = "It was refused permission ${o.denials} times and there is no check to show the work was done anyway."
+    }
+    match seal(j, path, tree, o) {
+        .Ok(c) => o.commit = c
+        .Err(why) => if o.why.is_empty() { o.why = why }
+    }
+    o
+}
+
+/// Runs the attempt this session was started for. 0 once the daemon has the outcome.
+pub fn run_node(home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock } {
+    let sid = (std.text.parse_u64(std.sys.Env.var("ORCHEX_SESSION") ?? "") ?? 0).to_u32()
+    let asked = match tell(home, sid, "node_job", "") {
+        .Ok(t) => t
+        .Err(why) => { std.sys.Stdio.eprintln("orchex node: $why"); return 1 }
+    }
+    let job: Option<Job> = try { .Some(std.json.decode<Job>(asked)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(j) = job else { std.sys.Stdio.eprintln("orchex node: the job could not be read"); return 1 }
+    let path = worktree_path(home, j.swarm, j.node, j.attempt)
+    let o = attempt(home, sid, j, path)
+    if tell(home, sid, "node_done", std.json.encode(o)) is .Err(why) {
+        // It was given up, and whoever did that cleans up after it.
+        std.sys.Stdio.eprintln("orchex node: $why")
+        return 1
+    }
+    // The daemon has logged that this is over, so a result that got no commit is tried once more.
+    if o.commit.is_empty() { tell_kept(home, j.swarm, sweep(home, j.swarm), false) } else { remove_worktree(j.repo, path) }
+    0
+}

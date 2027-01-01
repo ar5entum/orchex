@@ -1,0 +1,228 @@
+/// Finds projects so nobody has to type a path: folders the agents have worked in, and git
+/// repositories in the usual code folders. It only reads, and what it finds stays in `~/.orchex`.
+namespace orchex
+
+/// A folder and when it was last worked in, in nanoseconds.
+@derive(Eq, Show)
+pub struct Found { pub dir: str, pub used: i64 }
+
+/// A project as people and the conductor name it.
+@derive(std.Json, Eq, Show)
+pub struct Known { pub name: str, pub dir: str }
+
+/// Code folders looked in when the config names none.
+priv const USUAL_ROOTS: [str; 7] = ["Documents/code", "code", "projects", "dev", "src", "Developer", "repos"]
+
+/// How far below a code folder a repository can be.
+priv const ROOT_DEPTH: u64 = 3
+
+pub fn list_or_none(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+}
+
+/// When `path` last changed, or 0 when it isn't there.
+pub fn changed_at(path: str) -> i64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn expand_home(path: str, user: str) -> str {
+    if path == "~" { user.clone() } else if path.starts_with("~/") { "$user${path[1..path.len()]}" } else { path.clone() }
+}
+
+/// The code folders: every `root = <folder>` in the config, else the usual ones that exist. The
+/// first is where new projects go.
+pub fn code_roots(config: str, user: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for raw in config.lines() {
+        if config_line(raw) is .Some((key, val)) && key == "root" { out.push(expand_home(val, user)) }
+    }
+    if out.len() > 0 { return out }
+    for r in USUAL_ROOTS {
+        let dir = std.path.join(user, r)
+        if is_dir(dir) { out.push(dir) }
+    }
+    out
+}
+
+/// Whether `dir` can be a project: a folder of its own, not a home, code or temporary folder, nor
+/// anything under a hidden one, which is where tools keep worktrees and caches.
+pub fn is_project_dir(dir: str, user: str, roots: Vec<str>) -> bool {
+    if !dir.starts_with("/") || dir == "/" || dir == user || roots.contains(dir) { return false }
+    if dir.starts_with("/tmp/") || dir.starts_with("/private/") || dir.starts_with("/var/") { return false }
+    if dir.contains("/.") || dir.contains("/node_modules/") || dir.contains("\n") { return false }
+    // The folders every account starts with (`~/Documents`, `~/Downloads`) hold projects; they aren't ones.
+    let inner = if dir.starts_with("$user/") { dir[user.len() + 1..dir.len()].clone() } else { return true }
+    let plain: Vec<str> = ["Documents", "Downloads", "Desktop", "Library"]
+    inner.contains("/") || !plain.contains(inner)
+}
+
+priv fn scan_repos(dir: str, depth: u64, mut out: Vec<Found>) needs { std.sys.Fs } {
+    let entries = list_or_none(dir)
+    for e in entries {
+        if e.name == ".git" {
+            out.push(Found { dir: dir.clone(), used: std.num.max(changed_at(std.path.join(dir, ".git/index")), changed_at(std.path.join(dir, ".git/HEAD"))) })
+            return
+        }
+    }
+    if depth == 0 { return }
+    for e in entries {
+        if e.kind is .Dir && !e.name.starts_with(".") && e.name != "node_modules" { scan_repos(std.path.join(dir, e.name), depth - 1, mut out) }
+    }
+}
+
+/// Folders Pi has worked in: the first line of each session file names one.
+priv fn scan_pi(user: str, mut out: Vec<Found>) needs { std.sys.Fs } {
+    let base = std.path.join(user, ".pi/agent/sessions")
+    for e in list_or_none(base) {
+        let dir = std.path.join(base, e.name)
+        let files = list_or_none(dir)
+        if files.len() == 0 { continue }
+        // Named by date, so the last is the newest.
+        let newest = std.path.join(dir, files[files.len() - 1].name)
+        let head = first_line(newest)
+        let cwd: str = try { json_text(std.json.decode<std.json.Value>(head)?.get("cwd")?) } catch { _ => "" }
+        if !cwd.is_empty() { out.push(Found { dir: cwd, used: changed_at(newest) }) }
+    }
+}
+
+/// The text of a JSON string, or empty for anything else.
+pub fn json_text(v: std.json.Value) -> str {
+    if v is .Str { value } { value.clone() } else { "" }
+}
+
+priv fn first_line(path: str) -> str needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        let got = try std.sys.Fs.read_at(fd, 0, 8192, mut b)
+        std.sys.Fs.close(move fd)?
+        let _ = got?
+    } catch { std.sys.IoError { .. } => return "" }
+    let text = (move b).into_str_lossy()
+    let end = text.find("\n") ?? text.len()
+    text[0..end].clone()
+}
+
+/// The folder name Claude Code keeps a project's sessions under.
+pub fn claude_slug(dir: str) -> str {
+    let out = ""
+    for i in 0..dir.len() {
+        let b = dir.byte(i)
+        let keep = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        out.push(if keep { dir[i..i + 1] } else if (b & 0xc0) == 0x80 { "" } else { "-" })
+    }
+    out
+}
+
+/// Folders Claude Code has worked in: the keys of `projects` in `~/.claude.json`.
+priv fn scan_claude(user: str, mut out: Vec<Found>) needs { std.sys.Fs } {
+    let text = read_or_empty(std.path.join(user, ".claude.json"))
+    if text.is_empty() { return }
+    let dirs: Vec<str> = []
+    let _ = try {
+        let root = std.json.decode<std.json.Value>(text)?
+        if root.get("projects")? is .Object { keys, .. } { for i in 0..keys.len() { dirs.push(keys[i].clone()) } }
+        true
+    } catch { _ => false }
+    for d in dirs {
+        let used = changed_at(std.path.join(user, ".claude/projects/${claude_slug(d)}"))
+        out.push(Found { dir: d.clone(), used })
+    }
+}
+
+/// Everything found, most recently used first, each folder once.
+pub fn scan_projects(user: str, config: str) -> Vec<Found> needs { std.sys.Fs } {
+    let roots = code_roots(config, user)
+    let all: Vec<Found> = []
+    scan_pi(user, mut all)
+    scan_claude(user, mut all)
+    for r in roots { scan_repos(r, ROOT_DEPTH, mut all) }
+    let out: Vec<Found> = []
+    for f in all {
+        if !is_project_dir(f.dir, user, roots) { continue }
+        let seen = false
+        for o in mut out { if o.dir == f.dir { seen = true; o.used = std.num.max(o.used, f.used) } }
+        if !seen && is_dir(f.dir) { out.push(f.clone()) }
+    }
+    out.sort_by({ a, b => b.used.cmp(a.used) })
+    out
+}
+
+/// Names for `dirs`: the folder's own name, with its parent in front where two share one.
+pub fn name_projects(dirs: Vec<str>) -> Vec<Known> {
+    let out: Vec<Known> = []
+    for d in dirs {
+        let name = base_name(d)
+        let same: u64 = 0
+        for o in dirs { if base_name(o) == name { same += 1 } }
+        if same > 1 && d.len() > name.len() + 1 {
+            let above = d[0..d.len() - name.len() - 1].clone()
+            name = "${base_name(above)}/$name"
+        }
+        out.push(Known { name, dir: d.clone() })
+    }
+    out
+}
+
+pub fn catalog_path(home: str) -> str { std.path.join(home, "catalog") }
+
+/// The projects the last scan found, plus any in `also` it missed.
+pub fn read_catalog(home: str, also: Vec<ProjectInfo>) -> Vec<Known> needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    for line in read_or_empty(catalog_path(home)).lines() { if !line.is_empty() { dirs.push(line.clone()) } }
+    for p in also { if !dirs.contains(p.dir) { dirs.push(p.dir.clone()) } }
+    name_projects(dirs)
+}
+
+/// Which project a name means.
+@derive(Eq, Show)
+pub enum Match { One(Known), Many(Vec<Known>), Nothing }
+
+/// An exact name or folder wins; else the only one containing the words asked for.
+pub fn find_project(known: Vec<Known>, asked: str) -> Match {
+    let want = asked.trim().lower()
+    if want.is_empty() { return .Nothing }
+    let exact: Vec<Known> = []
+    let part: Vec<Known> = []
+    for k in known {
+        let name = k.name.lower()
+        if name == want || k.dir.lower() == want || base_name(k.dir).lower() == want { exact.push(k.clone()) }
+        else if loose(name).contains(loose(want)) { part.push(k.clone()) }
+    }
+    let hits = if exact.len() > 0 { exact } else { part }
+    if hits.len() == 0 { .Nothing } else if hits.len() == 1 { .One(hits[0].clone()) } else { .Many(hits) }
+}
+
+/// `My App`, `my-app` and `my_app` are one name when spoken.
+pub fn loose(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != ' ' && b != '-' && b != '_' { out.push(s[i..i + 1]) }
+    }
+    out
+}
+
+/// Whether Claude Code has been told to trust `dir` or a folder above it. Until then it stops at a
+/// question on its first screen, and none of its hooks run.
+pub fn claude_trusts(user: str, dir: str) -> bool needs { std.sys.Fs } {
+    let text = read_or_empty(std.path.join(user, ".claude.json"))
+    try {
+        let projects = std.json.decode<std.json.Value>(text)?.get("projects")?
+        let at = dir.clone()
+        loop {
+            let yes = try { projects.get(at)?.get("hasTrustDialogAccepted")? is .Bool { value } && value } catch { _ => false }
+            if yes { return true }
+            // A repository has to be trusted itself; a trusted folder around it isn't enough.
+            if std.sys.Fs.exists(std.path.join(at, ".git")) ?? false { break }
+            let name = base_name(at)
+            if name == at || at.len() <= name.len() + 1 { break }
+            at = at[0..at.len() - name.len() - 1].clone()
+        }
+        false
+    } catch { _ => false }
+}

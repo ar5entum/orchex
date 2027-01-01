@@ -1,0 +1,14 @@
+namespace orchex
+
+test "titles come from the session files" {
+    let c = "half a line\"ai-title\"}\n{\"type\":\"ai-title\",\"aiTitle\":\"Old\"}\n{\"type\":\"last-prompt\",\"lastPrompt\":\"hi\"}\n{\"type\":\"ai-title\",\"aiTitle\":\"New one\"}\n"
+    assert claude_title(c) == "New one"
+    assert claude_title("{\"type\":\"last-prompt\",\"lastPrompt\":\"fix\\nit\"}") == "fix it"
+    assert claude_title("{}") == ""
+    let p = "{\"type\":\"session\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Task from the person's main chat in Orchex, for the project x.\\n\\nAdd tests\"}]}}\n"
+    assert pi_title(p) == "Add tests"
+}
+
+test "continuing a conversation" {
+    assert pi_slug("/Users/me/code/app") == "--Users-me-code-app--"
+}

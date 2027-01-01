@@ -1,0 +1,114 @@
+/// The client/daemon wire protocol: `[u32 length][u8 kind][u32 session][payload]`, little-endian,
+/// where `length` counts everything after itself.
+namespace orchex
+
+// Client to daemon.
+pub const MSG_INPUT: u8 = 1
+pub const MSG_RESIZE: u8 = 2
+pub const MSG_SPAWN: u8 = 3
+pub const MSG_KILL: u8 = 4
+pub const MSG_ADD_PROJECT: u8 = 5
+pub const MSG_THEME: u8 = 6
+pub const MSG_SHUTDOWN: u8 = 7
+/// The session now in the main pane, so the next UI opens on it.
+pub const MSG_OPEN: u8 = 8
+/// A UI wants the state and every screen. Other connections only make calls.
+pub const MSG_ATTACH: u8 = 9
+/// The agent extension in session `session` is ready for `MSG_DELIVER` and `MSG_NUDGE`.
+pub const MSG_HELLO: u8 = 10
+/// An agent's request, a JSON `Call`; answered with `MSG_RESULT`.
+pub const MSG_CALL: u8 = 11
+/// A message from the person to a session.
+pub const MSG_MESSAGE: u8 = 12
+/// Focus on the project in this folder, or Auto when empty.
+pub const MSG_SCOPE: u8 = 13
+
+// Daemon to client.
+pub const MSG_STATE: u8 = 64
+pub const MSG_REPLAY: u8 = 65
+pub const MSG_OUTPUT: u8 = 66
+pub const MSG_SPAWNED: u8 = 67
+pub const MSG_ERROR: u8 = 68
+/// `session` is 1 when the call worked and 0 when the text says why not.
+pub const MSG_RESULT: u8 = 69
+pub const MSG_DELIVER: u8 = 70
+/// Reports are waiting for the conductor.
+pub const MSG_NUDGE: u8 = 71
+
+/// Raised when the messages change, so a new UI can tell it reached an old daemon.
+pub const PROTO_VERSION: u32 = 2
+
+pub const HEAD: u64 = 5
+pub const MAX_FRAME: u64 = 67_108_864
+
+pub struct Frame {
+    pub kind: u8,
+    pub sid: u32,
+    pub data: std.bytes.Bytes,
+}
+
+/// A peer sent a length no frame can have.
+@derive(Eq, Show)
+pub struct BadFrame { pub len: u64 }
+
+pub fn push_frame(mut out: std.bytes.Bytes, kind: u8, sid: u32, data: [u8]) {
+    out.push_u32_le((data.len() + HEAD).to_u32())
+    out.push_byte(kind)
+    out.push_u32_le(sid)
+    out.push_bytes(data)
+}
+
+priv fn u32_at(b: std.bytes.Bytes, at: u64) -> u32 {
+    b.byte(at).to_u32() | (b.byte(at + 1).to_u32() << 8) | (b.byte(at + 2).to_u32() << 16) | (b.byte(at + 3).to_u32() << 24)
+}
+
+/// Takes the first whole frame off the front of `rx`, or `.None` until the rest arrives.
+pub fn take_frame(mut rx: std.bytes.Bytes) -> Option<Frame> fails { BadFrame } {
+    if rx.len() < 4 { return .None }
+    let len = u32_at(rx, 0).to_u64()
+    if len < HEAD || len > MAX_FRAME { fail BadFrame { len } }
+    if rx.len() < 4 + len { return .None }
+    let data = std.bytes.Bytes.with_capacity(len - HEAD)
+    data.push_bytes(rx.view_of()[4 + HEAD..4 + len])
+    let f = Frame { kind: rx.byte(4), sid: u32_at(rx, 5), data: move data }
+    rx.consume(4 + len)
+    .Some(move f)
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProjectInfo { pub id: u32, pub name: str, pub dir: str }
+
+/// `kind` is `conductor`, `agent`, `shell`, or `job` for one of Orchex's own commands. `status` is `working`, `waiting` or `idle`, or empty
+/// for a program that does not say.
+@derive(std.Json, Eq, Show)
+pub struct SessionInfo { pub id: u32, pub project: u32, pub name: str, pub kind: str, pub alive: bool, pub status: str = "" }
+
+@derive(std.Json, Eq, Show)
+pub struct State { pub projects: Vec<ProjectInfo>, pub sessions: Vec<SessionInfo>, pub open: u32 = 0,
+    pub version: u32 = 0,
+    /// The project in focus, 0 for Auto.
+    pub scope: u32 = 0,
+    /// Reports kept back because they are from outside the focus.
+    pub held: u64 = 0,
+    /// Whether this daemon runs jobs and worktrees; one from before would start an agent instead.
+    pub jobs: bool = false,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SpawnReq { pub project: u32, pub kind: str, pub rows: u64, pub cols: u64, pub agent: str = "", pub title: str = "", pub task: str = "", pub resume: str = "",
+    /// The worktree to go on in, `.` for the project's own folder, or empty for a new one.
+    pub tree: str = "" }
+
+/// What an agent asks for. Each `op` reads the fields it needs.
+@derive(std.Json, Eq, Show)
+pub struct Call {
+    pub op: str,
+    pub project: str = "",
+    pub session: u32 = 0,
+    pub title: str = "",
+    pub text: str = "",
+    pub agent: str = "",
+    pub resume: str = "",
+    pub model: str = "",
+    pub effort: str = "",
+}

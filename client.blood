@@ -1,0 +1,1364 @@
+/// The UI: panes over the daemon's sessions. Closing it leaves every session running.
+namespace orchex
+
+/// One session's screen as this UI holds it.
+pub struct View {
+    sid: u32,
+    term: vt.Terminal,
+    last_out: u64,
+    belled: bool,
+    /// Whether `term` has the session's real size, or only the one it was probably started with.
+    sure: bool = false,
+}
+
+/// Something a typed command asked for that needs more than the UI's own state.
+pub enum Ask { Nothing, Read, Copy(str), Swarm(str) }
+
+/// What the keyboard is doing now.
+@derive(Copy, Eq, Show)
+pub enum Mode { Normal, Prefix, Picker, Agents, Projects, Scope, Help, Compose, ConfirmClose, Resize, Command, Read, ConfirmCancel }
+
+pub struct Ui {
+    sock: i32,
+    rx: std.bytes.Bytes,
+    tx: std.bytes.Bytes,
+    home: str,
+    state: State,
+    views: Vec<View>,
+    focus: Focus,
+    split: Split,
+    /// The project of the floating terminal, and the pane to go back to when it is put away.
+    float_in: u32,
+    back: Focus,
+    /// The shells that are floating terminals. Kept in a file, as the daemon does not know.
+    floats: Vec<u32>,
+    /// The split terminal's size in each project, as it is now, as last saved, and as it was when
+    /// resizing by key began.
+    sizes: Vec<(str, Size)>,
+    sizes_kept: Vec<(str, Size)>,
+    sizes_was: Vec<(str, Size)>,
+    /// Whether the mouse holds the split terminal's edge.
+    dragging: bool,
+    /// When the wheel last turned a page in a program that takes no mouse.
+    paged: u64 = 0,
+    mode: Mode,
+    sel: u64,
+    open: u32,
+    told_open: u32,
+    /// Shells asked for and not started yet: the project, and whether it floats.
+    shell_asked: Vec<(u32, bool)>,
+    /// Shells that would not start, so they are not tried over and over.
+    shell_failed: Vec<(u32, bool)>,
+    input: str,
+    pick: u64,
+    before: str,
+    notice: str,
+    agents: Agents,
+    known: Vec<Known>,
+    /// The folder just added, to select once the daemon lists it.
+    want: str,
+    greeted: bool,
+    outdated: bool,
+    themes: Vec<Theme>,
+    theme: Theme,
+    settings: Settings,
+    quit: bool,
+    lost: bool,
+    cols: u64,
+    rows: u64,
+    now: u64,
+    /// The session whose program was just sent a `:`, 0 for none. A second one opens the command line.
+    colon: u32 = 0,
+    /// Whether a space came after that `:`.
+    gap: bool = false,
+    /// How far back the pane was when the first of two colons was typed.
+    place: u64 = 0,
+    /// Where programs are looked for.
+    path: str = "",
+    /// Whether the person is here over ssh.
+    remote: bool = false,
+    /// The last typed command that is worth repeating.
+    again: str = "",
+    ask: Ask = Ask.Nothing,
+    page: Page = Page {},
+    /// Text on its way to the person's clipboard.
+    clip: str = "",
+    /// The swarm being cancelled.
+    swarm: str = "",
+    /// When a key or click last came, and whether the panes' sizes have to be sent again.
+    touched: u64 = 0,
+    claim: bool = false,
+}
+
+pub const HELP: [(str, str); 21] = [
+    ("←  →", "move between projects, session and terminal"),
+    ("↑  ↓", "open the previous or next session"),
+    ("c", "new session in this project with your default agent"),
+    ("C", "choose the agent for a new session, or change the default"),
+    ("m", "send a quick message without opening the session"),
+    ("p", "focus on one project, or go back to Auto"),
+    ("a", "add a project to the list"),
+    ("x", "close the selected session"),
+    ("r", "resize the terminal, or drag its edge"),
+    ("t", "pick a theme"),
+    ("T", "switch between the light and dark theme"),
+    ("PgUp  PgDn", "scroll back"),
+    ("d", "leave; every session keeps running"),
+    ("ctrl+b", "send ctrl+b itself"),
+    ("?  or  :", "this list; a command line of plain words"),
+    ("", ""),
+    ("in the list", "↑ ↓ choose, enter opens, m c a x as above"),
+    ("alt+i", "floating terminal, without ctrl+b; again to hide"),
+    ("alt+v  alt+h", "terminal on the right or below; again to hide"),
+    ("", "hidden terminals keep running"),
+    ("after ctrl+b", "alt+i, alt+v and alt+h go to the program"),
+]
+
+pub fn Ui.send(mut u: Ui, kind: u8, sid: u32, data: [u8]) { push_frame(mut u.tx, kind, sid, data) }
+
+pub fn Ui.view_at(u: Ui, sid: u32) -> Option<u64> {
+    for i in 0..u.views.len() { if u.views[i].sid == sid { return .Some(i) } }
+    .None
+}
+
+pub fn Ui.small(u: Ui) -> bool { is_small(u.cols, u.rows, u.remote) }
+pub fn Ui.narrow(u: Ui) -> bool { u.cols < narrow_under(u.remote) }
+
+/// `keys` on a window with a keyboard, the typed `words` on a phone's.
+pub fn Ui.hint(u: Ui, keys: str, words: str) -> str { if u.small() { words.clone() } else { keys.clone() } }
+
+pub fn Ui.layout(u: Ui) -> Layout { layout(u.cols, u.rows, u.narrow(), u.under(), u.split, u.split_size()) }
+
+/// The focused pane, not counting the floating terminal over it.
+priv fn Ui.under(u: Ui) -> Focus { if u.focus is .Float { u.back } else { u.focus } }
+
+/// The folder of the project whose split terminal is shown, which its size is kept under.
+priv fn Ui.split_dir(u: Ui) -> str {
+    let id = u.shell_project()
+    for p in u.state.projects { if p.id == id { return p.dir.clone() } }
+    ""
+}
+
+pub fn Ui.split_size(u: Ui) -> Size { size_for(u.sizes, u.split_dir()) }
+
+priv fn Ui.move_edge(mut u: Ui, col: u64, row: u64) {
+    let size = u.layout().edge_to(u.split_size(), col, row)
+    set_size(mut u.sizes, u.split_dir(), size)
+}
+
+/// Resizing by key, if there is something to resize.
+pub fn Ui.start_resize(mut u: Ui) {
+    if u.focus is .Float { u.notice = u.hint("the floating terminal has a fixed size; alt+i hides it", "the floating terminal has a fixed size") }
+    else if u.split is .Hidden { u.notice = u.hint("no terminal to resize: alt+v right, alt+h below", "no terminal to resize: ::below opens one") }
+    else if u.layout().edge().w == 0 { u.notice = "the window is too small to show both panes, so there is nothing to resize" }
+    else { u.sizes_was = u.sizes.clone(); u.start_mode(.Resize) }
+}
+
+/// Arrows move the edge the way they point. Sideways a step is two columns, about as far as one row.
+priv fn Ui.resize_key(mut u: Ui, code: u32) {
+    if code == terminal.KEY_ENTER { u.mode = .Normal; return }
+    if code == terminal.KEY_ESCAPE || code == 'q' { u.sizes = u.sizes_was.clone(); u.mode = .Normal; return }
+    let e = u.layout().edge()
+    if e.w == 0 { return }
+    let beside = u.split is .Beside
+    if code == '=' {
+        let was = u.split_size()
+        set_size(mut u.sizes, u.split_dir(), if beside { Size { w: 0, h: was.h } } else { Size { w: was.w, h: 0 } })
+    }
+    else if beside && (code == terminal.KEY_LEFT || code == 'h') { u.move_edge(e.x - 2, e.y) }
+    else if beside && (code == terminal.KEY_RIGHT || code == 'l') { u.move_edge(e.x + 2, e.y) }
+    else if !beside && (code == terminal.KEY_UP || code == 'k') { u.move_edge(e.x, e.y - 1) }
+    else if !beside && (code == terminal.KEY_DOWN || code == 'j') { u.move_edge(e.x, e.y + 1) }
+}
+
+/// Saves sizes that changed, once the resizing is over. Another window may have saved some too, so
+/// only this one's changes go into the file.
+pub fn Ui.keep_sizes(mut u: Ui) needs { std.sys.Fs } {
+    if u.dragging || u.mode is .Resize || u.sizes == u.sizes_kept { return }
+    let path = sizes_path(u.home)
+    let all = parse_sizes(read_or_empty(path))
+    for (dir, size) in u.sizes { if size_for(u.sizes_kept, dir) != size { set_size(mut all, dir, size) } }
+    u.sizes_kept = u.sizes.clone()
+    if !save_text(path, sizes_text(all)) { u.notice = "could not save $path" }
+}
+
+/// The project's shell in the floating terminal or the split one, 0 for none.
+pub fn Ui.shell(u: Ui, project: u32, floating: bool) -> u32 { u.state.shell_of(project, floating, u.floats) ?? 0 }
+
+/// The project the right-hand terminal and new sessions belong to.
+pub fn Ui.project(u: Ui) -> u32 {
+    if u.under() is .Side || u.open == 0 {
+        let rows = tree(u.state)
+        if u.sel < rows.len() {
+            return match rows[u.sel] {
+                .Project(id) => id,
+                .Session(id) => if u.state.session(id) is .Some(s) { s.project } else { 0 },
+            }
+        }
+    }
+    if u.state.session(u.open) is .Some(s) { return s.project }
+    0
+}
+
+/// The project of the open session: its shell is the one shown.
+priv fn Ui.shell_project(u: Ui) -> u32 {
+    if u.state.session(u.open) is .Some(s) { if s.kind == "conductor" { u.state.scope } else { s.project } } else { u.project() }
+}
+
+/// The session the focused pane shows, 0 for none.
+pub fn Ui.focused_sid(u: Ui) -> u32 {
+    match u.focus {
+        .Side => 0,
+        .Main => u.open,
+        .Term => u.shell(u.shell_project(), false),
+        .Float => u.shell(u.float_in, true),
+    }
+}
+
+/// The session `x` closes: the one in the focused pane, or the one selected in the list.
+priv fn Ui.to_close(u: Ui) -> Option<u32> {
+    if u.focus is .Side { return u.selected_session() }
+    let sid = u.focused_sid()
+    if sid == 0 { .None } else { .Some(sid) }
+}
+
+/// Opens the floating terminal of `project` over whatever is on screen.
+priv fn Ui.open_float(mut u: Ui, project: u32) {
+    if !(u.focus is .Float) { u.back = u.focus }
+    u.float_in = project
+    u.focus = .Float
+    u.retry_shell(project, true)
+}
+
+/// Shows the split terminal and moves to it.
+pub fn Ui.open_split(mut u: Ui, at: Split) {
+    u.split = at
+    u.focus = .Term
+    u.retry_shell(u.shell_project(), false)
+}
+
+/// Puts the split terminal away. Its shell keeps running.
+pub fn Ui.hide_split(mut u: Ui) {
+    u.dragging = false
+    if u.mode is .Resize { u.mode = .Normal }
+    u.split = .Hidden
+    if u.focus is .Term { u.focus = .Main }
+    if u.back is .Term { u.back = .Main }
+}
+
+priv fn Ui.retry_shell(mut u: Ui, project: u32, floating: bool) {
+    let i: u64 = 0
+    while i < u.shell_failed.len() { if u.shell_failed[i] == (project, floating) { let _ = u.shell_failed.try_remove(i) } else { i += 1 } }
+}
+
+/// Starts the shell of a terminal on screen, unless there is one or it was already asked for.
+priv fn Ui.need_shell(mut u: Ui, project: u32, floating: bool) {
+    let want = (project, floating)
+    if u.shell(project, floating) != 0 || u.shell_asked.contains(want) || u.shell_failed.contains(want) { return }
+    u.shell_asked.push(want)
+    u.spawn_req("shell", project, "")
+}
+
+/// Whether this is one of NvChad's terminal keys: alt+i floating, alt+v beside, alt+h below.
+priv fn is_term_key(code: u32, mods: u8) -> bool {
+    (mods & terminal.MOD_ALT) != 0 && (mods & (terminal.MOD_CTRL | terminal.MOD_SUPER | terminal.MOD_SHIFT)) == 0 && (code == 'i' || code == 'v' || code == 'h')
+}
+
+/// Each key opens its terminal and closes it again, from any pane. The other split key turns the
+/// split terminal round.
+pub fn Ui.term_key(mut u: Ui, code: u32) {
+    u.dragging = false
+    if code == 'i' {
+        if u.focus is .Float { u.focus = u.back; return }
+        // In the list, the selected project's; it has none on the conductor.
+        let p = u.project()
+        u.open_float(if p == 0 { u.shell_project() } else { p })
+        return
+    }
+    let at: Split = if code == 'v' { .Beside } else { .Below }
+    if u.split == at && u.layout().term.w > 0 { u.hide_split() } else { u.open_split(at) }
+}
+pub fn Ui.selected_session(u: Ui) -> Option<u32> {
+    if u.focus is .Side {
+        let rows = tree(u.state)
+        if u.sel < rows.len() && rows[u.sel] is .Session(id) { return .Some(id) }
+        return .None
+    }
+    if u.open != 0 { .Some(u.open) } else { .None }
+}
+
+pub fn Ui.open_session(mut u: Ui, sid: u32) {
+    if u.state.session(sid) is .Some(s) {
+        let rows = tree(u.state)
+        for i in 0..rows.len() { if rows[i] == Row.Session(sid) { u.sel = i } }
+        if s.kind == "shell" && u.floats.contains(sid) {
+            u.open_float(s.project)
+        } else if s.kind == "shell" {
+            // A shell belongs in the right-hand pane, beside a session of its own project.
+            let beside = if u.state.session(u.open) is .Some(o) { o.project == s.project } else { false }
+            if !beside {
+                u.open = 0
+                for o in u.state.sessions { if o.project == s.project && o.kind != "shell" { u.open = o.id } }
+            }
+            u.open_split(if u.split is .Hidden { .Beside } else { u.split })
+        } else {
+            u.open = sid
+            u.focus = .Main
+        }
+        if u.view_at(sid) is .Some(i) { u.views[i].belled = false }
+    }
+}
+
+/// The rows and columns a new session starts with: those of the pane it is for.
+pub fn Ui.start_size(u: Ui, shell: bool, floating: bool) -> (u64, u64) {
+    let l = u.layout()
+    let r = if !shell { l.main } else if floating { float_body(u.cols, u.rows, u.narrow()) } else { l.term }
+    (if r.h > 1 { r.h } else { 24 }, if r.w > 1 { r.w } else { 80 })
+}
+
+priv fn Ui.spawn_req(mut u: Ui, kind: str, project: u32, agent: str) {
+    let (rows, cols) = u.start_size(kind == "shell", u.focus is .Float)
+    let js = std.json.encode(SpawnReq { project, kind: kind.clone(), rows, cols, agent: agent.clone() })
+    u.send(MSG_SPAWN, 0, js)
+}
+
+priv fn Ui.set_theme(mut u: Ui, name: str) {
+    if theme_index(u.themes, name) is .Some(i) {
+        u.theme = u.themes[i].clone()
+        for v in mut u.views {
+            v.term.set_palette(u.theme.palette())
+            v.term.set_color_scheme(u.theme.scheme())
+        }
+    }
+}
+
+/// Changes these settings in the config file and leaves the rest of it alone.
+pub fn Ui.save_config(mut u: Ui, sets: Vec<(str, str)>) needs { std.sys.Fs } {
+    let path = std.path.join(u.home, "config")
+    if !save_text(path, set_config(read_or_empty(path), sets)) { u.notice = "could not save $path" }
+}
+
+/// Makes the theme on screen the saved one, and tells the daemon.
+priv fn Ui.keep_theme(mut u: Ui) needs { std.sys.Fs } {
+    u.settings.choose(u.themes, u.theme.name)
+    u.save_config(u.settings.entries())
+    let name = u.theme.name.clone()
+    u.send(MSG_THEME, 0, name)
+}
+
+pub fn Ui.type_into(mut u: Ui, sid: u32, bytes: [u8]) {
+    if bytes.len() == 0 { return }
+    if u.view_at(sid) is .Some(i) { u.views[i].term.scroll(.Bottom) }
+    u.send(MSG_INPUT, sid, bytes)
+}
+
+pub fn Ui.step_session(mut u: Ui, down: bool) {
+    let rows = tree(u.state)
+    let ids: Vec<u32> = []
+    let at: Option<u64> = .None
+    for r in rows {
+        if r is .Session(id) && u.state.session(id) is .Some(s) && s.kind != "shell" {
+            if id == u.open { at = .Some(ids.len()) }
+            ids.push(id)
+        }
+    }
+    if ids.len() == 0 { return }
+    let i = at ?? 0
+    let next = if at is .None { 0 } else if down { (i + 1) % ids.len() } else { (i + ids.len() - 1) % ids.len() }
+    u.open_session(ids[next])
+}
+
+pub fn Ui.start_mode(mut u: Ui, m: Mode) {
+    u.mode = m
+    u.input = ""
+}
+
+/// Commands shared by the prefix key and the sidebar.
+pub fn Ui.command(mut u: Ui, code: u32) -> bool needs { std.sys.Fs } {
+    if code == 'c' {
+        let p = u.project()
+        if p == 0 { u.notice = u.hint("add a project first (a)", "choose a project in ::list, or ::add one") } else {
+            u.spawn_req("agent", p, "")
+            u.notice = load_agents(u.home, u.project_dir(), u.path).passed_over()
+        }
+    } else if code == 'C' {
+        if u.project() == 0 { u.notice = u.hint("add a project first (a)", "choose a project in ::list, or ::add one") } else {
+            u.agents = load_agents(u.home, u.project_dir(), u.path)
+            u.start_mode(.Agents)
+            u.pick = 0
+            for i in 0..u.agents.list.len() { if u.agents.list[i].name == u.agents.default { u.pick = i } }
+        }
+    } else if code == 'm' {
+        // A message to a shell would run as a command.
+        let agent = if u.selected_session() is .Some(id) && u.state.session(id) is .Some(s) { s.kind != "shell" && s.alive } else { false }
+        if agent { u.start_mode(.Compose) } else { u.notice = "choose a running agent first" }
+    } else if code == 'a' {
+        u.known = read_catalog(u.home, u.state.projects)
+        u.pick = 0
+        u.start_mode(.Projects)
+    } else if code == 'x' {
+        if u.to_close() is .Some(_) { u.start_mode(.ConfirmClose) } else { u.notice = "choose a session first" }
+    } else {
+        return false
+    }
+    true
+}
+
+pub fn Ui.prefix_key(mut u: Ui, code: u32, mods: u8, kind: u8, key: u32) needs { std.sys.Fs } {
+    u.mode = .Normal
+    if code == 'b' && (mods & terminal.MOD_CTRL) != 0 { u.pane_key(code, mods, kind, key); return }
+    if is_term_key(code, mods) { u.pane_key(code, mods, kind, key); return }
+    let left = code == terminal.KEY_LEFT || code == 'h'
+    let right = code == terminal.KEY_RIGHT || code == 'l'
+    // Moving out of the floating terminal puts it away: it covers the pane being moved to.
+    if u.focus is .Float && (left || right) { u.focus = u.back }
+    else if left { u.focus = u.focus.step(false) }
+    else if right {
+        if u.focus is .Main && u.split is .Hidden { u.notice = u.hint("no terminal open: alt+v right, alt+h below, alt+i floating", "no terminal open: ::term opens one") }
+        else { u.focus = u.focus.step(true) }
+    }
+    else if code == terminal.KEY_UP || code == 'k' { u.step_session(false) }
+    else if code == terminal.KEY_DOWN || code == 'j' { u.step_session(true) }
+    else if code == 'd' { u.quit = true }
+    else if code == '?' { u.show_help() }
+    else if colons_in(code) > 0 { u.colon = 0; u.start_mode(.Command) }
+    else if code == 'r' { u.start_resize() }
+    else if code == 'p' {
+        u.known = read_catalog(u.home, u.state.projects)
+        u.pick = 0
+        u.start_mode(.Scope)
+    }
+    else if code == 't' {
+        u.before = u.theme.name.clone()
+        u.start_mode(.Picker)
+        u.pick = theme_index(u.themes, u.before) ?? 0
+    } else if code == 'T' {
+        let name = u.settings.toggled(u.theme.name)
+        u.set_theme(name)
+        u.keep_theme()
+    } else if code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN {
+        if u.view_at(u.focused_sid()) is .Some(i) {
+            u.views[i].term.scroll(if code == terminal.KEY_PAGE_UP { .PageUp } else { .PageDown })
+        }
+    } else { let _ = u.command(code) }
+}
+
+/// Edits the one-line input. True when Enter was pressed.
+pub fn Ui.edit(mut u: Ui, code: u32, mods: u8) -> bool {
+    if code == terminal.KEY_ENTER { return true }
+    if code == terminal.KEY_BACKSPACE {
+        let end = u.input.len()
+        while end > 0 {
+            end -= 1
+            if (u.input.byte(end) & 0xc0) != 0x80 { break }
+        }
+        u.input = u.input[0..end].clone()
+    } else if code == 'u' && (mods & terminal.MOD_CTRL) != 0 {
+        u.input = ""
+    } else if is_text(code) && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 {
+        u.input.push(std.text.from_scalar(code))
+    }
+    false
+}
+
+pub fn Ui.preview(mut u: Ui) {
+    let hits = match_themes(u.themes, u.input)
+    if u.pick >= hits.len() { u.pick = if hits.len() == 0 { 0 } else { hits.len() - 1 } }
+    if hits.len() > 0 {
+        let name = u.themes[hits[u.pick]].name.clone()
+        u.set_theme(name)
+    }
+}
+
+priv fn Ui.picker_key(mut u: Ui, code: u32, mods: u8) needs { std.sys.Fs } {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    if code == terminal.KEY_DOWN || (ctrl && code == 'n') { u.pick += 1; u.preview() }
+    else if code == terminal.KEY_UP || (ctrl && code == 'p') { if u.pick > 0 { u.pick -= 1 }; u.preview() }
+    else if u.edit(code, mods) { u.keep_theme(); u.mode = .Normal }
+    else { if u.input.len() > 0 || code == terminal.KEY_BACKSPACE { u.pick = 0 }; u.preview() }
+}
+
+/// The rows of the project list for what has been typed: a name and a folder. The focus list has
+/// Auto on top, with no folder.
+pub fn Ui.project_rows(u: Ui) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let want = loose(u.input.lower())
+    if u.mode is .Scope && "auto".contains(want) { out.push(("Auto", "")) }
+    // Projects already in the list come first.
+    for pass in 0..2u64 {
+        for k in u.known {
+            let listed = false
+            for p in u.state.projects { if p.dir == k.dir { listed = true } }
+            if listed == (pass == 0) && loose(k.name.lower()).contains(want) { out.push((k.name.clone(), k.dir.clone())) }
+        }
+    }
+    out
+}
+
+priv fn Ui.projects_key(mut u: Ui, code: u32, mods: u8) {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let rows = u.project_rows()
+    if code == terminal.KEY_DOWN || (ctrl && code == 'n') { if u.pick + 1 < rows.len() { u.pick += 1 } }
+    else if code == terminal.KEY_UP || (ctrl && code == 'p') { if u.pick > 0 { u.pick -= 1 } }
+    else if u.edit(code, mods) {
+        let typed = u.input.starts_with("/") || u.input.starts_with("~")
+        if u.pick >= rows.len() && !typed { return }
+        let dir = if typed { u.input.clone() } else { rows[u.pick].1.clone() }
+        if u.mode is .Scope { u.send(MSG_SCOPE, 0, dir) } else {
+            u.want = dir.clone()
+            u.send(MSG_ADD_PROJECT, 0, dir)
+        }
+        u.mode = .Normal
+    } else { u.pick = 0 }
+}
+
+/// The folder of the project in question, or empty.
+pub fn Ui.project_dir(u: Ui) -> str {
+    for p in u.state.projects { if p.id == u.project() { return p.dir.clone() } }
+    ""
+}
+
+/// Makes `name` the default agent of this project alone, or says what it is.
+pub fn Ui.set_default(mut u: Ui, name: str) needs { std.sys.Fs } {
+    let dir = u.project_dir()
+    if dir.is_empty() { u.notice = u.hint("choose a project first", "choose a project in ::list"); return }
+    let agents = load_agents(u.home, dir, u.path)
+    if !name.is_empty() {
+        if name != NO_DEFAULT && agents.find(name) is .Err(why) { u.notice = why; return }
+        let gone = if name == NO_DEFAULT { "" } else { agents.gone(name, u.path) }
+        if !gone.is_empty() { u.notice = gone; return }
+        let all: Vec<str> = []
+        for p in u.state.projects { all.push(p.dir.clone()) }
+        u.notice = ""
+        u.save_config([(project_key(dir, all), name.clone())])
+        if !u.notice.is_empty() { return }
+        agents = load_agents(u.home, dir, u.path)
+    }
+    u.notice = "${base_name(dir)} starts ${agents.default}${if agents.own { "" } else { ", the usual default" }}${if agents.skipped.is_empty() { "" } else { "; ${agents.skipped} is not installed" }}"
+}
+
+/// Enter starts the chosen agent; tab makes it the default.
+priv fn Ui.agents_key(mut u: Ui, code: u32, mods: u8) needs { std.sys.Fs } {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let hits = u.agents.matching(u.input)
+    if code == terminal.KEY_DOWN || (ctrl && code == 'n') { if u.pick + 1 < hits.len() { u.pick += 1 } }
+    else if code == terminal.KEY_UP || (ctrl && code == 'p') { if u.pick > 0 { u.pick -= 1 } }
+    else if code == terminal.KEY_TAB {
+        if u.pick < hits.len() {
+            let name = u.agents.list[hits[u.pick]].name.clone()
+            let gone = u.agents.gone(name, u.path)
+            if !gone.is_empty() { u.notice = gone; u.mode = .Normal; return }
+            if u.agents.own { u.notice = "the default is $name; this project keeps its own, ${u.agents.default}" } else { u.agents.default = name.clone() }
+            u.save_config([("agent", name)])
+        }
+    } else if u.edit(code, mods) {
+        // codex:gpt-5.5:high is not in the list but can be started.
+        if hits.len() == 0 && !u.input.is_empty() {
+            match u.agents.find(u.input.trim()) {
+                .Ok(_) => { let spec = u.input.trim().clone(); u.spawn_req("agent", u.project(), spec) }
+                .Err(why) => u.notice = why
+            }
+            u.mode = .Normal
+        }
+        if u.pick < hits.len() {
+            let name = u.agents.list[hits[u.pick]].name.clone()
+            u.spawn_req("agent", u.project(), name)
+            u.mode = .Normal
+        }
+    } else { u.pick = 0 }
+}
+
+pub fn Ui.side_key(mut u: Ui, code: u32) needs { std.sys.Fs } {
+    let rows = tree(u.state)
+    if code == terminal.KEY_DOWN || code == 'j' { if u.sel + 1 < rows.len() { u.sel += 1 } }
+    else if code == terminal.KEY_UP || code == 'k' { if u.sel > 0 { u.sel -= 1 } }
+    else if code == terminal.KEY_ESCAPE { u.focus = .Main }
+    else if code == terminal.KEY_ENTER {
+        if u.sel < rows.len() {
+            match rows[u.sel] {
+                .Session(id) => u.open_session(id)
+                .Project(_) => { let _ = u.command('c') }
+            }
+        }
+    } else if colons_in(code) > 0 { u.colon = 0; u.start_mode(.Command) }
+    else if code == '?' && u.small() { u.show_help() }
+    else { let _ = u.command(code) }
+}
+
+/// Sends a key to the app in the focused pane.
+pub fn Ui.pane_key(mut u: Ui, code: u32, mods: u8, kind: u8, key: u32) needs { std.sys.Fs } {
+    let sid = u.focused_sid()
+    if u.state.session(sid) is .Some(s) && s.kind == "conductor" && !s.alive {
+        if code == terminal.KEY_ENTER && kind != terminal.KEY_RELEASE { u.send(MSG_KILL, sid, b""); u.spawn_req("conductor", 0, "") }
+        return
+    }
+    if sid == 0 {
+        if code == terminal.KEY_ENTER && kind != terminal.KEY_RELEASE {
+            if u.focus is .Term { u.retry_shell(u.shell_project(), false) }
+            if u.focus is .Float { u.retry_shell(u.float_in, true) }
+        }
+        if u.focus is .Main && kind != terminal.KEY_RELEASE { let _ = u.command(code) }
+        return
+    }
+    if u.view_at(sid) is .Some(i) && to_vt_key(code, mods, kind, key) is .Some(ev) {
+        let b = u.views[i].term.encode_key(ev, .Both)
+        if kind == terminal.KEY_RELEASE { u.send(MSG_INPUT, sid, b.view_of()) } else { u.type_into(sid, b.view_of()) }
+    }
+}
+
+pub fn Ui.key(mut u: Ui, code: u32, mods: u8, kind: u8, key: u32) needs { std.sys.Fs } {
+    let release = kind == terminal.KEY_RELEASE
+    if release && !(u.mode is .Normal && !(u.focus is .Side)) { return }
+    if u.mode is .Normal && u.colons(code, mods, kind) { return }
+    if u.mode is .Normal && is_term_key(code, mods) {
+        // Holding the key down must not flicker it, and no program sees half a key press.
+        if kind == terminal.KEY_PRESS { u.notice = ""; u.term_key(code) }
+        return
+    }
+    if !release { u.notice = "" }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let (code, mods) = u.plain_key(code, mods)
+    match u.mode {
+        .Normal => {
+            if !release && ctrl && code == 'b' { u.mode = .Prefix }
+            else if u.focus is .Side { u.side_key(code) }
+            else { u.pane_key(code, mods, kind, key) }
+        }
+        .Prefix => u.prefix_key(code, mods, kind, key)
+        .Help => u.mode = .Normal
+        .Resize => u.resize_key(code)
+        .Command => if code == terminal.KEY_ESCAPE { u.colon = 0; u.mode = .Normal } else { u.command_key(code, mods) }
+        .Read => u.page_key(code, mods)
+        .ConfirmCancel => {
+            if code == 'y' { u.send(MSG_CALL, 0, std.json.encode(Call { op: "swarm_cancel", text: u.swarm.clone() })) }
+            u.mode = .Normal
+        }
+        .ConfirmClose => {
+            if code == 'y' && u.to_close() is .Some(id) { u.send(MSG_KILL, id, b"") }
+            u.mode = .Normal
+        }
+        .Picker => if code == terminal.KEY_ESCAPE {
+            let name = u.before.clone()
+            u.set_theme(name)
+            u.mode = .Normal
+        } else { u.picker_key(code, mods) }
+        .Agents => if code == terminal.KEY_ESCAPE { u.mode = .Normal } else { u.agents_key(code, mods) }
+        .Compose => if code == terminal.KEY_ESCAPE { u.mode = .Normal } else if u.edit(code, mods) {
+            let text = u.input.clone()
+            if !text.is_empty() && u.selected_session() is .Some(id) {
+                u.send(MSG_MESSAGE, id, text)
+                u.notice = "sent to ${u.label(id)}"
+            }
+            u.mode = .Normal
+        }
+        .Projects | .Scope => if code == terminal.KEY_ESCAPE { u.mode = .Normal } else { u.projects_key(code, mods) }
+    }
+}
+
+pub fn Ui.paste(mut u: Ui, text: str) {
+    match u.mode {
+        .Compose | .Projects | .Scope | .Picker | .Agents | .Command => {
+            for part in text.lines() { u.input.push(part); if u.mode is .Compose { u.input.push(" ") } }
+            u.input = u.input.trim().clone()
+            if u.mode is .Agents || u.mode is .Projects || u.mode is .Scope { u.pick = 0 }
+            if u.mode is .Picker { u.pick = 0; u.preview() }
+        }
+        .Normal => {
+            if u.small() && pasted_command(text) is .Some(line) {
+                u.colon = 0
+                u.gap = false
+                u.start_mode(.Command)
+                u.input = line
+                return
+            }
+            let sid = u.focused_sid()
+            if u.view_at(sid) is .Some(i) {
+                let b = u.views[i].term.encode_paste(text)
+                u.type_into(sid, b.view_of())
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn Ui.mouse(mut u: Ui, kind: u8, button: u8, col: u64, row: u64, mods: u8) {
+    if u.dragging {
+        if kind == terminal.MOUSE_DRAG { u.move_edge(col, row); return }
+        // Moving or pressing with nothing held means the release was missed.
+        if kind == terminal.MOUSE_RELEASE || kind == terminal.MOUSE_PRESS || kind == terminal.MOUSE_MOVE { u.dragging = false }
+        if kind != terminal.MOUSE_PRESS { return }
+    }
+    if u.mode is .Resize { u.dragging = u.grabs(kind, button, col, row); return }
+    if !(u.mode is .Normal) { return }
+    if u.focus is .Float {
+        let box = float_box(u.cols, u.rows)
+        let r = float_body(u.cols, u.rows, u.narrow())
+        let within = r.has(col, row)
+        // A drag that leaves the terminal still belongs to it.
+        if within || kind == terminal.MOUSE_DRAG || kind == terminal.MOUSE_RELEASE {
+            if r.w == 0 { return }
+            u.mouse_in(r, u.shell(u.float_in, true), kind, button, std.num.clamp(col, r.x, r.x + r.w - 1), std.num.clamp(row, r.y, r.y + r.h - 1), mods)
+            return
+        }
+        if kind != terminal.MOUSE_PRESS || box.has(col, row) || u.narrow() { return }
+        // A click beside it puts it away and then counts as usual.
+        u.focus = u.back
+    }
+    if u.grabs(kind, button, col, row) { u.dragging = true; return }
+    let l = u.layout()
+    if l.side.has(col, row) {
+        let rows = tree(u.state)
+        if kind == terminal.MOUSE_PRESS {
+            u.focus = .Side
+            let (_, list) = split_side(l.side, rows.len())
+            if row < list.y { return }
+            let top = if u.sel >= list.h { u.sel + 1 - list.h } else { 0 }
+            let i = top + row - list.y
+            if i < rows.len() {
+                u.sel = i
+                if rows[i] is .Session(id) { u.open_session(id) }
+            }
+        }
+        if kind == terminal.MOUSE_SCROLL_DOWN && u.sel + 1 < rows.len() { u.sel += 1 }
+        if kind == terminal.MOUSE_SCROLL_UP && u.sel > 0 { u.sel -= 1 }
+        return
+    }
+    let (r, sid, f): (Rect, u32, Focus) =
+        if l.main.has(col, row) { (l.main, u.open, .Main) }
+        else if l.term.has(col, row) { (l.term, u.shell(u.shell_project(), false), .Term) }
+        else { return }
+    if kind == terminal.MOUSE_PRESS { u.focus = f }
+    u.mouse_in(r, sid, kind, button, col, row, mods)
+}
+
+/// Whether this mouse event takes hold of the split terminal's edge.
+priv fn Ui.grabs(u: Ui, kind: u8, button: u8, col: u64, row: u64) -> bool {
+    kind == terminal.MOUSE_PRESS && button == 0 && u.layout().edge().has(col, row)
+}
+
+/// Gives a mouse event inside `r` to the program there, or scrolls if it does not use the mouse.
+priv fn Ui.mouse_in(mut u: Ui, r: Rect, sid: u32, kind: u8, button: u8, col: u64, row: u64, mods: u8) {
+    let .Some(i) = u.view_at(sid) else { return }
+    if kind == terminal.MOUSE_PRESS && row + 1 == r.y + r.h && col >= r.x && newer_label(r.w, u.views[i].term.viewport_offset(), u.small()) is .Some((at, text)) {
+        if col >= r.x + at && col < r.x + at + std.text.str_width(text) { u.views[i].term.scroll(.Bottom); return }
+    }
+    let wheel = kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN
+    let agent = if u.state.session(sid) is .Some(s) { s.kind != "shell" } else { false }
+    if wheel && agent && u.views[i].term.is_alt_screen() && u.views[i].term.modes().mouse_tracking is .None {
+        // Arrows, which a terminal sends for the wheel here, would step through an agent's old prompts.
+        // A swipe is many events, and one page is enough for it.
+        if u.paged == 0 || u.now > u.paged + 300_000_000 { u.paged = u.now; u.press_page(i, kind == terminal.MOUSE_SCROLL_UP) }
+        return
+    }
+    let .Some(ev) = to_vt_mouse(kind, button, col - r.x, row - r.y, mods) else { return }
+    let b = u.views[i].term.encode_mouse(ev)
+    if b.len() > 0 { u.send(MSG_INPUT, sid, b.view_of()) }
+    else if kind == terminal.MOUSE_SCROLL_UP { u.views[i].term.scroll(.Delta(3)) }
+    else if kind == terminal.MOUSE_SCROLL_DOWN { u.views[i].term.scroll(.Delta(-3)) }
+}
+
+/// A session's name in the list. Every shell is just `shell` to the daemon.
+priv fn Ui.name_of(u: Ui, s: SessionInfo) -> str {
+    if s.kind != "shell" { return s.name.clone() }
+    let name = if s.project == 0 { "home terminal" } else { "terminal" }
+    if u.floats.contains(s.id) { "$name (floating)" } else { name }
+}
+
+/// `project / session`, the way a session is named everywhere.
+pub fn Ui.label(u: Ui, sid: u32) -> str {
+    let .Some(s) = u.state.session(sid) else { return "" }
+    let p = u.state.project_name(s.project)
+    if p.is_empty() { u.name_of(s) } else { "$p / ${u.name_of(s)}" }
+}
+
+pub fn Ui.on_state(mut u: Ui, move st: State) {
+    let split_was = if u.split is .Hidden { 0 } else { u.shell(u.shell_project(), false) }
+    let float_was = if u.focus is .Float { u.shell(u.float_in, true) } else { 0 }
+    u.state = move st
+    if u.state.version != PROTO_VERSION { u.outdated = true; return }
+    // A shell that has ended, by itself or closed, takes its pane with it.
+    if float_was != 0 && u.state.session(float_was) is .None { u.focus = u.back; u.notice = "the terminal ended" }
+    if split_was != 0 && u.state.session(split_was) is .None { u.hide_split(); u.notice = "the terminal ended" }
+    let k: u64 = 0
+    while k < u.floats.len() {
+        let there = if u.state.session(u.floats[k]) is .Some(s) { s.kind == "shell" } else { false }
+        if there { k += 1 } else { let _ = u.floats.try_remove(k) }
+    }
+    if !u.greeted {
+        u.greeted = true
+        let there = false
+        for s in u.state.sessions { if s.kind == "conductor" { there = true } }
+        if !there { u.floats.clear(); u.spawn_req("conductor", 0, "") }
+    }
+    if !u.want.is_empty() {
+        let rows = tree(u.state)
+        for p in u.state.projects { if p.dir == u.want {
+            for k in 0..rows.len() { if rows[k] == Row.Project(p.id) { u.sel = k; u.focus = .Side } }
+            u.want = ""
+        } }
+    }
+    let i: u64 = 0
+    while i < u.views.len() {
+        if u.state.session(u.views[i].sid) is .None { let _ = u.views.try_remove(i) } else { i += 1 }
+    }
+    if u.told_open == 0 && u.state.open == 0 { for s in u.state.sessions { if s.kind == "conductor" { u.open = s.id } } }
+    if u.state.session(u.open) is .None {
+        let last = u.state.open
+        u.open = if u.state.session(last) is .Some(_) { last } else { 0 }
+        for s in u.state.sessions { if s.kind != "shell" && u.open == 0 { u.open = s.id } }
+    }
+    if u.told_open == 0 && u.open != 0 {
+        let rows = tree(u.state)
+        for i in 0..rows.len() { if rows[i] == Row.Session(u.open) { u.sel = i } }
+    }
+    let n = tree(u.state).len()
+    if u.sel >= n { u.sel = if n == 0 { 0 } else { n - 1 } }
+}
+
+pub fn Ui.new_view(mut u: Ui, sid: u32, rows: u64, cols: u64) -> u64 {
+    if u.view_at(sid) is .Some(i) { return i }
+    let t = vt.Terminal.new(rows, cols)
+    t.set_palette(u.theme.palette())
+    t.set_color_scheme(u.theme.scheme())
+    u.views.push(View { sid, term: move t, last_out: 0, belled: false })
+    u.views.len() - 1
+}
+
+/// Applies one frame from the daemon.
+pub fn Ui.frame(mut u: Ui, f: Frame) {
+    if f.kind == MSG_STATE {
+        let got: Option<State> = try { .Some(std.json.decode<State>(text_of(f.data))?) } catch { std.json.Bad { .. } => .None }
+        if got is .Some(st) { u.on_state(move st) }
+    } else if f.kind == MSG_REPLAY && f.data.len() >= 4 {
+        let rows = f.data.byte(0).to_u64() | (f.data.byte(1).to_u64() << 8)
+        let cols = f.data.byte(2).to_u64() | (f.data.byte(3).to_u64() << 8)
+        let i = u.new_view(f.sid, rows, cols)
+        u.views[i].sure = true
+        u.views[i].term.feed(f.data.view_range(4, f.data.len()))
+        let skip: Vec<vt.Event> = []
+        u.views[i].term.drain_events(mut skip)
+    } else if f.kind == MSG_OUTPUT {
+        // The size it was started with, or a program that draws its whole screen at once is garbled.
+        let shell = if u.state.session(f.sid) is .Some(s) { s.kind == "shell" } else { false }
+        let (rows, cols) = u.start_size(shell, false)
+        let i = u.new_view(f.sid, rows, cols)
+        u.views[i].term.feed(f.data.view_of())
+        u.views[i].last_out = u.now
+        let evs: Vec<vt.Event> = []
+        u.views[i].term.drain_events(mut evs)
+        let watching = f.sid == u.focused_sid()
+        for e in evs { if e is .Bell && !watching { u.views[i].belled = true } }
+    } else if f.kind == MSG_SPAWNED {
+        if u.state.session(f.sid) is .Some(s) {
+            if s.kind != "shell" { u.open_session(f.sid) } else {
+                // Shells start in the order they were asked for.
+                let at: Option<u64> = .None
+                for i in 0..u.shell_asked.len() { if at is .None && u.shell_asked[i].0 == s.project { at = .Some(i) } }
+                if at is .Some(i) {
+                    let floating = u.shell_asked[i].1
+                    if floating { u.floats.push(f.sid) }
+                    // The size it was started with, or its first lines wrap in the wrong place.
+                    let (rows, cols) = u.start_size(true, floating)
+                    let _ = u.new_view(f.sid, rows, cols)
+                    let _ = u.shell_asked.try_remove(i)
+                }
+            }
+        }
+    } else if f.kind == MSG_ERROR {
+        u.notice = text_of(f.data)
+        for x in u.shell_asked { u.shell_failed.push(x) }
+        u.shell_asked.clear()
+    } else if f.kind == MSG_RESULT {
+        // Only cancelling a swarm is asked this way.
+        let said = text_of(f.data)
+        // What a daemon from before swarms answers.
+        u.notice = if said == "There is no session 0." { "swarms start working after orchex stop and orchex" } else { said }
+    }
+}
+
+/// Makes each visible session the size of its pane, and gives each terminal on screen a shell.
+pub fn Ui.fit_panes(mut u: Ui) {
+    let l = u.layout()
+    let want: Vec<(u32, Rect)> = [(u.open, l.main)]
+    if l.term.w > 0 {
+        let p = u.shell_project()
+        if u.open != 0 || u.focus is .Term { u.need_shell(p, false) }
+        want.push((u.shell(p, false), l.term))
+    }
+    if u.focus is .Float {
+        u.need_shell(u.float_in, true)
+        want.push((u.shell(u.float_in, true), float_body(u.cols, u.rows, u.narrow())))
+    }
+    for (sid, r) in want {
+        if r.w < 2 || r.h < 2 { continue }
+        if u.view_at(sid) is .Some(i) {
+            // Another window may have changed the size since, which this one is not told.
+            if u.claim || !u.views[i].sure || u.views[i].term.rows() != r.h || u.views[i].term.cols() != r.w {
+                u.views[i].term.resize(r.h, r.w)
+                u.views[i].sure = true
+                let b = std.bytes.Bytes.new()
+                b.push_u16_le(r.h.to_u16())
+                b.push_u16_le(r.w.to_u16())
+                u.send(MSG_RESIZE, sid, b.view_of())
+            }
+        }
+    }
+    u.claim = false
+    if u.mode is .Read { u.page.fit(u.cols) }
+}
+
+priv fn Ui.mood_of(u: Ui, s: SessionInfo) -> Mood {
+    if s.alive && s.status == "waiting" { return .NeedsYou }
+    if s.alive && s.status == "working" { return .Working }
+    // The bell still counts for one that says it is idle; its output does not.
+    if u.view_at(s.id) is .Some(i) && s.status == "idle" { return mood(s.alive, u.views[i].belled, 0, u.now) }
+    if u.view_at(s.id) is .Some(i) { mood(s.alive, u.views[i].belled, u.views[i].last_out, u.now) }
+    else { mood(s.alive, false, 0, u.now) }
+}
+
+priv fn Ui.draw_pane(u: Ui, mut g: terminal.Grid, r: Rect, sid: u32, title: str, empty: Vec<str>, focused: bool) {
+    if r.w == 0 { return }
+    draw_title(mut g, r, title, focused, u.theme)
+    u.draw_body(mut g, r, sid, empty, focused)
+}
+
+/// A session's screen, or `empty` when there is none.
+priv fn Ui.draw_body(u: Ui, mut g: terminal.Grid, r: Rect, sid: u32, empty: Vec<str>, focused: bool) {
+    if r.w == 0 { return }
+    if u.view_at(sid) is .Some(i) {
+        draw_screen(mut g, r, u.views[i].term, u.theme)
+        let c = u.views[i].term.cursor()
+        if focused && c.visible && u.views[i].term.viewport_offset() == 0 && c.row < r.h && c.col < r.w {
+            terminal.set_cursor(mut g, r.x + c.col, r.y + c.row, true)
+        }
+        draw_newer(mut g, r, u.views[i].term.viewport_offset(), u.small(), u.theme)
+    } else {
+        fill(mut g, r, ink(u.theme.fg, u.theme.bg))
+        for k in 0..empty.len() {
+            if k + 1 < r.h && r.w > 4 {
+                let _ = put(mut g, r.x + 2, r.y + 1 + k, r.w - 4, empty[k], ink(if k == 0 { u.theme.fg } else { u.theme.muted }, u.theme.bg))
+            }
+        }
+    }
+}
+
+pub fn Ui.draw(u: Ui, mut g: terminal.Grid) {
+    let t = u.theme
+    terminal.hide_cursor(mut g)
+    fill(mut g, Rect { x: 0, y: 0, w: u.cols, h: u.rows }, ink(t.fg, t.bg))
+    if u.rows < 4 || u.cols < 12 { return }
+    let l = u.layout()
+    if l.side.w > 0 {
+        let lines: Vec<SideLine> = []
+        for r in tree(u.state) {
+            match r {
+                .Project(id) => lines.push(SideLine { text: u.state.project_name(id), heading: true, mood: .Idle, open: false })
+                .Session(id) => if u.state.session(id) is .Some(s) {
+                    let m = u.mood_of(s)
+                    lines.push(SideLine { text: u.name_of(s), heading: false, mood: m, open: id == u.open })
+                }
+            }
+        }
+        let (brand, list) = split_side(l.side, lines.len())
+        // The title carries the name when there is no room for the brand.
+        draw_title(mut g, l.side, if brand.h > 0 { "projects" } else { "orchex" }, u.focus is .Side, t)
+        draw_brand(mut g, brand, t)
+        draw_side(mut g, list, lines, u.sel, u.focus is .Side, t)
+        if lines.len() == 0 {
+            let _ = put(mut g, list.x + 2, list.y + 1, list.w - 4, "no projects yet", ink(t.muted, t.bg_dark))
+        }
+        if l.side.w < u.cols { draw_divider(mut g, l.side.w, u.rows - 1, false, t) }
+    }
+    if l.main.w > 0 {
+        let hint: Vec<str> = if u.state.projects.len() == 0 { ["Welcome to Orchex.", "", "a        add a project", "ctrl+b ? every key"] }
+            else { ["No session open.", "", "c        start an agent in this project", "ctrl+b ? every key"] }
+        if u.small() { for h in mut hint { if h.starts_with("ctrl+b ?") { h = ":        every command" } } }
+        u.draw_pane(mut g, l.main, u.open, if u.open == 0 { "session" } else { u.label(u.open) }, hint, u.focus is .Main)
+    }
+    if l.term.w > 0 {
+        // The edge has the accent colour while it is being moved.
+        let moving = u.dragging || u.mode is .Resize
+        if l.main.w > 0 && l.term.y == l.main.y { draw_divider(mut g, l.term.x - 1, u.rows - 1, moving, t) }
+        let p = u.shell_project()
+        let title = u.terminal_name(p)
+        u.draw_pane(mut g, l.term, u.shell(p, false), title, u.no_shell(p, false), u.focus is .Term)
+        if moving && l.term.y != l.main.y { draw_title(mut g, l.term, title, true, t) }
+    }
+    if u.focus is .Float {
+        if !u.narrow() { draw_frame(mut g, float_box(u.cols, u.rows), u.terminal_name(u.float_in), "alt+i hides", t.bg, t) }
+        u.draw_body(mut g, float_body(u.cols, u.rows, u.narrow()), u.shell(u.float_in, true), u.no_shell(u.float_in, true), true)
+    }
+    if u.mode is .Read { draw_page(mut g, Rect { x: 0, y: 0, w: u.cols, h: u.rows - 1 }, u.page, t) }
+    u.draw_status_line(mut g)
+    // On a small window lists leave the bottom line, which says how to use them.
+    let rows = if u.small() { u.rows - 1 } else { u.rows }
+    if u.mode is .Picker { draw_picker(mut g, u.cols, rows, u.themes, match_themes(u.themes, u.input), u.pick, u.input, t) }
+    if u.mode is .Agents {
+        let found: Vec<(str, str)> = []
+        for i in u.agents.matching(u.input) { found.push((u.agents.list[i].name.clone(), if u.agents.missing.contains(u.agents.list[i].name) { "not installed" } else { u.agents.list[i].command.clone() })) }
+        draw_list(mut g, u.cols, rows, "agents", found, u.agents.default, u.pick, u.input, t)
+    }
+    if u.mode is .Projects || u.mode is .Scope {
+        let focused = if u.state.scope == 0 { "Auto" } else { u.state.project_name(u.state.scope) }
+        draw_list(mut g, u.cols, rows, if u.mode is .Scope { "focus" } else { "add a project" }, u.project_rows(), if u.mode is .Scope { focused } else { "" }, u.pick, u.input, t)
+    }
+    if u.mode is .Help {
+        let lines: Vec<(str, str)> = []
+        for h in HELP { lines.push(h.clone()) }
+        draw_help(mut g, u.cols, u.rows, lines, t)
+    }
+}
+
+/// What a terminal without a shell says.
+priv fn Ui.no_shell(u: Ui, project: u32, floating: bool) -> Vec<str> {
+    if u.shell_failed.contains((project, floating)) { ["The shell did not start.", "enter    try again"] } else { ["Starting…"] }
+}
+
+priv fn Ui.terminal_name(u: Ui, project: u32) -> str {
+    let name = u.state.project_name(project)
+    if name.is_empty() { "terminal" } else { "terminal: $name" }
+}
+
+/// What the focused pane shows, for a window where it has no title.
+priv fn Ui.here(u: Ui) -> str {
+    match u.focus {
+        .Term => u.terminal_name(u.shell_project()),
+        .Float => "${u.terminal_name(u.float_in)} (floating)",
+        .Side => if u.selected_session() is .Some(id) { u.label(id) } else { u.state.project_name(u.project()) },
+        .Main => u.label(u.open),
+    }
+}
+
+priv fn Ui.draw_status_line(u: Ui, mut g: terminal.Grid) {
+    let y = u.rows - 1
+    let small = u.small()
+    let target = if u.mode is .ConfirmClose { u.to_close() } else { u.selected_session() }
+    let who = if target is .Some(id) { u.label(id) } else { "" }
+    let short = if target is .Some(id) && u.state.session(id) is .Some(s) { cut(u.name_of(s), 14, false) } else { "" }
+    let scope = if u.state.scope == 0 { "auto" } else { "focus: ${u.state.project_name(u.state.scope)}" }
+    let both = !(u.focus is .Float) && u.layout().edge().w > 0
+    let pages = std.num.max((u.page.lines.len() + u.rows - 2) / (u.rows - 1), 1)
+    let (tag, hot, text): (str, bool, str) = match u.mode {
+        .Prefix => ("ctrl+b", true, if small { "a key, or : for a command" } else if both { "←→ panes  ↑↓ sessions  r resize  c new  C agent  m message  p focus  a add  x close  t theme  d leave  ? help" }
+            else { "←→ panes  ↑↓ sessions  c new  C agent  m message  p focus  a add  x close  t theme  d leave  ? help" }),
+        .Resize => ("resize", true, if small && u.split is .Beside { "h left, l right, = usual, enter keeps, q undoes" } else if small { "k up, j down, = usual, enter keeps, q undoes" } else if u.split is .Beside { "←→ move the edge, = usual size, enter keeps, esc goes back" } else { "↑↓ move the edge, = usual size, enter keeps, esc goes back" }),
+        .Compose => (if small { "to $short" } else { "to $who" }, true, "${u.input}▏"),
+        .Command => (":", true, if u.input.is_empty() && !u.again.is_empty() { "▏ enter repeats ${u.again}" } else { "${u.input}▏" }),
+        .Read => ("${std.num.min(u.page.top / (u.rows - 1) + 1, pages)}/$pages", true, if small { "space b page  c copy  q close" } else { "space and b turn the page, n and p go to the next or previous message, c copies the one at the top, q closes" }),
+        .Projects => ("add", true, if small { "type a name; enter adds, : next" } else { "type a name, or a path starting with / or ~, enter adds it" }),
+        .Scope => ("focus", true, if small { "enter chooses, : next, ⌫ back" } else { "enter focuses; Auto lets the conductor use every project" }),
+        .ConfirmClose => ("close", true, if small { "Stop $who? y stops it" } else { "Stop $who? y to stop it, any other key to keep it" }),
+        .ConfirmCancel => ("cancel", true, "Stop swarm ${u.swarm}? y stops it; finished tasks keep their commits"),
+        .Picker => ("theme", true, if small { "enter keeps, : next, ⌫ back" } else { "type to filter, ↑↓ preview, enter keeps, esc goes back" }),
+        .Agents => ("agent", true, if small { "enter starts, : next, = default" } else { "enter starts it, tab makes it the default, esc goes back" }),
+        .Help => ("help", true, "any key closes this"),
+        .Normal => (scope, false, if !u.notice.is_empty() { u.notice.clone() } else {
+            let name = if small { u.here() } else { who }
+            if u.state.held > 0 { "$name   ${u.state.held} held from other projects" } else { name }
+        }),
+    }
+    if small && u.mode is .Normal && u.notice.is_empty() {
+        draw_small_status(mut g, u.cols, y, cut(tag, 14, false), text, if u.focus is .Side { ": menu" } else { ":: menu" }, u.theme)
+        return
+    }
+    if small || u.mode is .Compose || u.mode is .Command {
+        let typing = u.mode is .Compose || u.mode is .Command
+        let n = draw_bar(mut g, u.cols, y, std.num.max(u.rows / 4, 1), cut(tag, 18, false), hot, text, typing, u.theme)
+        if u.mode is .Command { draw_commands(mut g, u.cols, y + 1 - n, match_commands(u.input), u.theme) }
+        return
+    }
+    draw_status(mut g, u.cols, y, tag, hot, text, if !(u.mode is .Normal) { "" }
+        else if u.cols >= 130 && both { "alt+i float  alt+v right  alt+h below  ctrl+b r resize  ctrl+b ?" }
+        else if u.cols >= 110 { "alt+i float  alt+v right  alt+h below  ctrl+b ?" } else { "ctrl+b ?" }, u.theme)
+}
+
+/// `dark` or `light`, as macOS is set; empty when it can't be told.
+priv fn system_look() -> str needs { std.sys.Process } {
+    if !(std.os.target() is .MacOs) { return "" }
+    let cmd = std.sys.command("/usr/bin/defaults")
+    std.sys.arg(mut cmd, "read")
+    std.sys.arg(mut cmd, "-g")
+    std.sys.arg(mut cmd, "AppleInterfaceStyle")
+    try {
+        // The key is only there in dark mode.
+        let out = std.sys.Process.run_status(cmd)?
+        if out.stdout.trim() == "Dark" { "dark" } else { "light" }
+    } catch { std.sys.IoError { .. } => "" }
+}
+
+priv fn Ui.follow_system(mut u: Ui) needs { std.sys.Process, std.sys.Fs } {
+    if u.mode is .Picker { return }
+    let look = system_look()
+    if look.is_empty() || look == u.settings.seen { return }
+    let next = u.settings.follow(look)
+    u.settings.seen = look
+    if next is .Some(name) { u.set_theme(name) }
+    u.keep_theme()
+}
+
+/// Asks for the mouse. `terminal.Host` asks only for 1003, every movement, and a phone's terminal may
+/// not know that one: Termux then takes Orchex for a program without a mouse and sends a swipe as up
+/// and down keys, which step through old prompts. The last one a terminal knows is the one it uses.
+priv const MOUSE_ON: str = "\x1b[?1000h\x1b[?1002h\x1b[?1003h"
+priv const MOUSE_OFF: str = "\x1b[?1003l\x1b[?1002l\x1b[?1000l"
+
+/// The least time between frames of a program's output on a small window.
+priv const FRAME_NS: u64 = 100_000_000
+
+priv const APPEARANCE_NS: u64 = 3_000_000_000
+
+/// Nanoseconds the loop may sleep before something here needs doing.
+priv fn Ui.nap(u: Ui, esc_due: u64, next_look: u64, draw_at: u64) -> i64 {
+    let until = next_look
+    if draw_at != 0 { until = std.num.min(until, draw_at) }
+    if esc_due != 0 { until = std.num.min(until, esc_due) }
+    if u.tx.len() > 0 { until = std.num.min(until, u.now + 4_000_000) }
+    for v in u.views { if v.last_out != 0 && v.last_out + WORKING_NS > u.now { until = std.num.min(until, v.last_out + WORKING_NS) } }
+    let now = std.perf.now_ns()
+    if until <= now { 1_000_000 } else { (until - now).to_i64() }
+}
+
+priv fn connect(home: str) -> Option<i32> needs { std.sys.Unix } {
+    try {
+        let c = std.sys.Unix.connect(socket_path(home))?
+        .Some(std.os.into_raw(move c))
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Starts the daemon in its own session, so it outlives this terminal.
+priv fn start_daemon(home: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(home)?
+        let cmd = std.sys.command(std.sys.Process.self_path()?)
+        std.sys.arg(mut cmd, "daemon")
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.File { path: std.path.join(home, "daemon.log"), append: true },
+            stderr: std.sys.Stream.MergeStdout,
+            own_group: false,
+            reset_sigpipe: true,
+            detached: true,
+        })?
+        disown(move child)
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// A connection to the daemon, starting one if needed, and whether it was.
+pub fn reach_daemon(home: str) -> Option<(i32, bool)> needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if connect(home) is .Some(fd) { return .Some((fd, false)) }
+    if !start_daemon(home) { return .None }
+    for _ in 0..100u64 {
+        std.sys.Clock.sleep(std.time.Duration { ns: 30_000_000 })
+        if connect(home) is .Some(fd) { return .Some((fd, true)) }
+    }
+    .None
+}
+
+/// Asks the daemon to stop, ending every session. False if none was running.
+pub fn stop_daemon(home: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    let .Some(fd) = connect(home) else { return false }
+    let tx = std.bytes.Bytes.new()
+    push_frame(mut tx, MSG_SHUTDOWN, 0, b"")
+    let _ = sock_flush(fd, mut tx)
+    // The daemon closes the socket as it goes.
+    let rx = std.bytes.Bytes.new()
+    while sock_fill(fd, mut rx) { rx.clear() }
+    sock_close(fd)
+    true
+}
+
+priv fn Ui.read_socket(mut u: Ui) needs { std.sys.Net } {
+    if !sock_fill(u.sock, mut u.rx) { u.lost = true }
+    loop {
+        let f: Option<Frame> = try { take_frame(mut u.rx)? } catch { BadFrame { .. } => { u.lost = true; .None } }
+        if f is .Some(x) { u.frame(x) } else { break }
+    }
+}
+
+priv fn Ui.host_event(mut u: Ui, ev: terminal.Event, scr: terminal.Screen) needs { std.sys.Fs } {
+    if ev is .Key { kind, .. } && kind != terminal.KEY_RELEASE { u.touch() }
+    if ev is .Mouse { kind, .. } && (kind == terminal.MOUSE_PRESS || kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN) { u.touch() }
+    if ev is .Paste { .. } { u.touch() }
+    match ev {
+        .Key { code, mods, kind, key, .. } => u.key(code, mods, kind, key)
+        .Mouse { kind, button, col, row, mods, .. } => u.mouse(kind, button, col.to_u64(), row.to_u64(), mods)
+        .Paste { span } => {
+            let b = std.bytes.Bytes.new()
+            b.push_bytes(scr.rx.view_span(span))
+            u.paste((move b).into_str_lossy())
+        }
+        _ => {}
+    }
+    u.keep_sizes()
+}
+
+pub fn sizes_path(home: str) -> str { std.path.join(home, "sizes") }
+priv fn floats_path(home: str) -> str { std.path.join(home, "floating") }
+
+/// Session numbers, one to a line. Anything else is skipped.
+pub fn parse_ids(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for line in text.lines() { let n = std.text.parse_u64(line.trim()) ?? 0; if n != 0 && n <= 0xffffffff { out.push(n.to_u32()) } }
+    out
+}
+
+pub fn ids_text(ids: Vec<u32>) -> str {
+    let out = ""
+    for id in ids { out.push("$id\n") }
+    out
+}
+
+/// Why the UI closed.
+@derive(Copy, Eq, Show)
+pub enum Left { Asked, Lost, Outdated }
+
+/// Runs the UI on daemon socket `sock` until the user leaves or it can't go on.
+/// `fresh` is whether this run started the background process.
+pub fn run_ui(home: str, sock: i32, add: str, fresh: bool)
+    -> Left
+    needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Clock }
+{
+    let _ = try { std.os.fcntl_nonblocking(sock, true)?; true } catch { std.os.Errno { .. } => false }
+    let themes = all_themes()
+    let settings = parse_settings(read_or_empty(std.path.join(home, "config")))
+    let theme = themes[theme_index(themes, settings.theme) ?? 0].clone()
+    let sizes = parse_sizes(read_or_empty(sizes_path(home)))
+    let u = Ui {
+        sock, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), home: home.clone(),
+        state: State { projects: [], sessions: [] }, views: [], focus: .Main, split: .Hidden, float_in: 0, back: .Main,
+        floats: parse_ids(read_or_empty(floats_path(home))),
+        sizes: sizes.clone(), sizes_kept: sizes, sizes_was: [], dragging: false, mode: .Normal,
+        sel: 0, open: 0, told_open: 0, shell_asked: [], shell_failed: [], input: "", pick: 0, before: "", notice: "",
+        agents: parse_agents("", [], ""), known: [], want: "", greeted: false, outdated: false, themes: move themes, theme: move theme, settings, quit: false, lost: false,
+        cols: 80, rows: 24, now: std.perf.now_ns(), touched: std.perf.now_ns(), remote: over_ssh(), path: std.sys.Env.var("PATH") ?? "",
+    }
+    u.send(MSG_ATTACH, 0, b"")
+    if !add.is_empty() { u.send(MSG_ADD_PROJECT, 0, add) }
+    let h = terminal.Host.open()
+    let _ = h.write(MOUSE_ON)
+    let wake = terminal.WakeChannel.open()
+    let ws = h.size()
+    let scr = terminal.Screen.from_caps(terminal.caps_from_env(), if u.theme.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }, ws.ws_col, ws.ws_row)
+    let buf: [u8; 16384] = [0; 16384]
+    let rev: u64 = 0
+    let next_look: u64 = 0
+    let floats_kept = u.floats.clone()
+    // When the last frame that changed anything went out, and whether a key has been pressed since.
+    let shown: u64 = 0
+    let pressed = true
+    let mouse = true
+    let noted: (u64, u64) = (0, 0)
+    let swipes: Vec<str> = []
+    let splash = shows_splash(Scene {
+        fresh, tty: h.is_tty(), term: std.sys.Env.var("TERM") ?? "", env: std.sys.Env.var("ORCHEX_SPLASH") ?? "",
+        setting: splash_setting(read_or_empty(std.path.join(home, "config"))), cols: scr.cols.to_u64(), rows: scr.rows.to_u64(),
+    })
+    // When it goes, once it is on screen.
+    let splash_end: u64 = 0
+    while !u.quit && !u.lost && !u.outdated {
+        u.now = std.perf.now_ns()
+        if u.now >= next_look { u.follow_system(); next_look = u.now + APPEARANCE_NS }
+        u.cols = scr.cols.to_u64()
+        u.rows = scr.rows.to_u64()
+        if noted != (u.cols, u.rows) { noted = (u.cols, u.rows); note_window(home, u.cols, u.rows, u.remote) }
+        u.fit_panes()
+        if u.greeted && u.floats != floats_kept {
+            floats_kept = u.floats.clone()
+            let _ = save_text(floats_path(home), ids_text(floats_kept))
+        }
+        if u.open != u.told_open {
+            u.told_open = u.open
+            u.send(MSG_OPEN, u.open, b"")
+        }
+        if !sock_flush(sock, mut u.tx) { u.lost = true; break }
+        // A page is for selecting text, which a terminal only does while the mouse is its own.
+        if mouse == (u.mode is .Read) {
+            mouse = !mouse
+            if !h.write(if mouse { MOUSE_ON } else { MOUSE_OFF }) { break }
+        }
+        if !u.clip.is_empty() {
+            if !h.write(u.clip) { break }
+            u.clip = ""
+        }
+        // A program that prints a lot must not fill a phone's slow link with frames nobody sees.
+        let draw_at = if u.small() && !pressed && u.now < shown + FRAME_NS { shown + FRAME_NS } else { 0 }
+        if splash {
+            // Once, and by now the main chat is being started behind it.
+            if splash_end == 0 {
+                draw_splash(mut scr.grid, u.cols, u.rows, u.now, u.theme)
+                rev += 1
+                let n = scr.present(rev)
+                if !h.show(mut scr, n) { break }
+                splash_end = u.now + SPLASH_NS
+            }
+            if u.now >= splash_end { splash = false; pressed = true; continue }
+        } else if draw_at == 0 {
+            u.draw(mut scr.grid)
+            rev += 1
+            let n = scr.present(rev)
+            if !h.show(mut scr, n) { break }
+            if n > 0 { shown = u.now; pressed = false }
+        }
+        let ready = wake.wait_host(mut h, sock, u.nap(scr.esc_due, next_look, if splash { splash_end } else { draw_at }))
+        if ready < 0 { break }
+        u.now = std.perf.now_ns()
+        if (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0 {
+            let size = h.size()
+            scr.fit(size.ws_col, size.ws_row)
+            scr.dirty = true
+            splash = false
+            pressed = true
+            // Coming back from a stop, the library asks for its own mouse mode again and no other.
+            if (ready & terminal.WAIT_RESUMED) != 0 && mouse { let _ = h.write(MOUSE_ON) }
+        }
+        if (ready & terminal.WAIT_EXTRA) != 0 { u.read_socket() }
+        if (ready & terminal.WAIT_INPUT) != 0 {
+            let got = h.read(u.now + 1_000_000, mut buf)
+            if got < 0 { break }
+            pressed = true
+            if u.remote && swipe_in(buf[0..got.to_u64()]) is .Some(what) && !swipes.contains(what) { swipes.push(what.clone()); note_swipe(home, what) }
+            scr.keys_from_host(h)
+            loop {
+                let ev = scr.read_event(buf[0..got.to_u64()])
+                if ev is .None { break }
+                if splash {
+                    let skip = splash_event(ev)
+                    if !(skip is .Stay) { splash = false }
+                    if !(skip is .EndAndPass) { continue }
+                }
+                u.host_event(ev, scr)
+            }
+        } else if scr.esc_due != 0 && u.now >= scr.esc_due {
+            loop {
+                let ev = scr.read_event(b"")
+                if ev is .None { break }
+                if splash { splash = false; continue }
+                u.host_event(ev, scr)
+            }
+        }
+        u.answer_ask()
+    }
+    (move wake).close()
+    let _ = h.write(MOUSE_OFF)
+    let _ = (move h).close()
+    sock_close(sock)
+    if u.outdated { .Outdated } else if u.lost { .Lost } else { .Asked }
+}
+
+/// Makes one request of the daemon as session `sid`.
+pub fn call_daemon(home: str, sid: u32, c: Call) -> Result<str, str> needs { std.sys.Unix, std.sys.Net } {
+    let .Some(fd) = connect(home) else { return .Err("Orchex is not running") }
+    let tx = std.bytes.Bytes.new()
+    push_frame(mut tx, MSG_CALL, sid, std.json.encode(c))
+    let rx = std.bytes.Bytes.new()
+    let said: Result<str, str> = .Err("Orchex closed the connection")
+    let open = sock_flush(fd, mut tx)
+    while open {
+        let f: Option<Frame> = try { take_frame(mut rx)? } catch { BadFrame { .. } => { open = false; .None } }
+        if f is .Some(x) {
+            if x.kind == MSG_RESULT { said = if x.sid == 1 { .Ok(text_of(x.data)) } else { .Err(text_of(x.data)) }; break }
+        } else if open { open = sock_read(fd, mut rx) }
+    }
+    sock_close(fd)
+    said
+}

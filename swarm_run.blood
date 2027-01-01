@@ -1,0 +1,317 @@
+/// The daemon's side of build swarms: it writes the logs, starts the wrappers and hears back from
+/// them. What should happen next is decided in `swarm.blood`.
+namespace orchex
+
+/// One wrapper, in a session of its own.
+pub struct Run {
+    pub swarm: str,
+    pub node: str,
+    pub attempt: u32,
+    pub sid: u32,
+    /// When it is stopped, on the `std.perf` clock.
+    pub due: u64,
+    /// The outcome is in, and it is only cleaning up.
+    pub over: bool,
+}
+
+/// How long a wrapper may take to clean up. Something its agent left running could hold its
+/// terminal open for ever.
+priv const TIDY_NS: u64 = 60_000_000_000
+/// How long a swarm's report waits for what interrupted attempts had to be committed.
+priv const SWEEP_NS: u64 = 120_000_000_000
+
+/// Adds a line to a swarm's log and waits until it is on disk.
+priv fn append_log(d: Daemon, id: str, e: Event) -> bool needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(log_path(d.home, id), .Append)?
+        let wrote = try {
+            std.sys.Fs.write_all(fd, event_line(e))?
+            std.sys.Fs.sync(fd, .Ordered)?
+        }
+        std.sys.Fs.close_quiet(move fd)
+        wrote?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Makes `e` happen to swarm `k`: in memory and in its log. When the log can't be written the swarm
+/// stops there, since a restart would otherwise not know what was done.
+priv fn happen(mut d: Daemon, k: u64, move e: Event) -> bool needs { std.sys.Fs } {
+    e.at = d.wall
+    if !d.swarms[k].apply(e) { return false }
+    if append_log(d, d.swarms[k].id, e) { return true }
+    stick(mut d, k)
+    false
+}
+
+priv fn stick(mut d: Daemon, k: u64) {
+    if d.swarms[k].stuck { return }
+    d.swarms[k].stuck = true
+    let project = project_at(d, d.swarms[k].plan.repo)
+    d.reports.push(Report { sid: 0, project, text: "The swarm \"${d.swarms[k].plan.name}\" (${d.swarms[k].id}) has stopped: Orchex could not write to ${d.home}. Once there is room, it goes on the next time Orchex starts." })
+}
+
+priv fn project_at(d: Daemon, dir: str) -> u32 {
+    for p in d.projects { if p.dir == dir { return p.id } }
+    0
+}
+
+priv fn swarm_at(d: Daemon, id: str) -> Option<u64> {
+    for k in 0..d.swarms.len() { if d.swarms[k].id == id { return .Some(k) } }
+    .None
+}
+
+priv fn run_at(d: Daemon, sid: u32) -> Option<u64> {
+    for r in 0..d.runs.len() { if d.runs[r].sid == sid { return .Some(r) } }
+    .None
+}
+
+priv fn swarm_report(d: Daemon, s: Swarm) -> Report {
+    let text = s.report.clone()
+    if text.len() > 6000 { text = "${text[0..text.floor_char_boundary(6000)]}...\nThe rest: orchex swarm show ${s.id}" }
+    Report { sid: 0, project: project_at(d, s.plan.repo), text, swarm: s.id.clone() }
+}
+
+/// Picks up every swarm the last daemon left. Work that finished stays finished; a run that was cut
+/// off is marked so, and starts again from the same input.
+priv fn recover(mut d: Daemon) needs { std.sys.Fs } {
+    let found = std.sys.Fs.list(std.path.join(d.home, "swarms")) ?? []
+    for f in found {
+        let id = f.name.clone()
+        if !is_swarm_id(id) { continue }
+        d.next_id = std.num.max(d.next_id, swarm_number(id).to_u32() + 1)
+        let path = log_path(d.home, id)
+        let text = read_or_empty(path)
+        let log = read_log(text)
+        for e in log.events { d.next_id = std.num.max(d.next_id, e.session + 1) }
+        // Its first line was never finished, so nobody was told it exists.
+        if log.events.len() == 0 && !log.damaged { continue }
+        let .Some(s) = replay(id, log) else {
+            d.reports.push(Report { sid: 0, project: 0, text: "The log of swarm $id is damaged, so it was not picked up again. The log is $path." })
+            continue
+        }
+        if s.taken { continue }
+        if s.ended { d.reports.push(swarm_report(d, s)); continue }
+        // The next line must not run on from half of one.
+        if log.len < text.len() && !save_text(path, text[0..log.len]) { s.stuck = true }
+        d.swarms.push(move s)
+        let k = d.swarms.len() - 1
+        if d.swarms[k].stuck { d.swarms[k].stuck = false; stick(mut d, k); continue }
+        for i in 0..d.swarms[k].nodes.len() {
+            if !d.swarms[k].nodes[i].state.is_live() { continue }
+            // Nobody knows what it cost, so it counts as all it was allowed.
+            let e = Event { ev: "cut", node: d.swarms[k].nodes[i].spec.key.clone(), attempt: d.swarms[k].nodes[i].attempt, micros: d.swarms[k].plan.cap }
+            let _ = happen(mut d, k, e)
+        }
+        d.sweeps.push(id)
+    }
+}
+
+/// Starts, skips and ends whatever is due, one step for each swarm in turn.
+priv fn advance(mut d: Daemon, mut ss: Vec<Session>) needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Process } {
+    let moved = d.swarms.len() > 0
+    while moved {
+        moved = false
+        let k: u64 = 0
+        while k < d.swarms.len() {
+            let runs: u64 = 0
+            let preparing = false
+            for s in d.swarms {
+                runs += s.live()
+                if s.plan.repo == d.swarms[k].plan.repo { for n in s.nodes { if n.state is .Preparing { preparing = true } } }
+            }
+            match d.swarms[k].next(runs, preparing) {
+                .Wait => {}
+                .Skip { node, why } => { if happen(mut d, k, Event { ev: "skipped", node: d.swarms[k].nodes[node].spec.key.clone(), text: why }) { moved = true } }
+                .Start(i) => { if start_node(mut d, mut ss, k, i) { moved = true } }
+                .End => {
+                    // Its last wrapper may still be removing a worktree.
+                    let busy = false
+                    for r in d.runs { if r.swarm == d.swarms[k].id { busy = true } }
+                    // So that the report can say what was kept of the interrupted ones.
+                    for (_, id) in d.saving { if id == d.swarms[k].id { busy = true } }
+                    for id in d.sweeps { if id == d.swarms[k].id { busy = true } }
+                    if !busy && happen(mut d, k, Event { ev: "ended", text: d.swarms[k].summary() }) {
+                        d.reports.push(swarm_report(d, d.swarms[k]))
+                        let _ = d.swarms.try_remove(k)
+                        nudge(mut d, ss.view_linear())
+                        moved = true
+                        continue
+                    }
+                }
+            }
+            k += 1
+        }
+    }
+    for id in d.sweeps {
+        d.saving.push((std.perf.now_ns() + SWEEP_NS, id.clone()))
+        run_apart(["sweep", id.clone()])
+    }
+    d.sweeps.clear()
+}
+
+/// Starts a wrapper for node `i` of swarm `k`. True when anything changed.
+priv fn start_node(mut d: Daemon, mut ss: Vec<Session>, k: u64, i: u64) -> bool
+    needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Process }
+{
+    let .Some(sid) = take_id(mut d) else { stick(mut d, k); return false }
+    if !happen(mut d, k, d.swarms[k].start_event(i, sid)) { return false }
+    let id = d.swarms[k].id.clone()
+    let node = d.swarms[k].nodes[i].spec.key.clone()
+    let attempt = d.swarms[k].nodes[i].attempt
+    let me = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "orchex" }
+    let info = SessionInfo { id: sid, project: 0, name: "$id/$node", kind: "node", alive: true }
+    match open_pty(mut d, mut ss, info, d.home, 24, 200, me, ["node"], "", "") {
+        .Ok(_) => d.runs.push(Run { swarm: id, node, attempt, sid, due: std.perf.now_ns() + d.swarms[k].plan.minutes * 60_000_000_000, over: false })
+        .Err(why) => { let _ = happen(mut d, k, Event { ev: "failed", node, attempt, text: why }) }
+    }
+    true
+}
+
+/// Gives up run `r` for `why`: the node fails and the wrapper, if it is still there, is stopped. What
+/// it cost is not known, so it counts as all it was allowed.
+priv fn give_up(mut d: Daemon, mut ss: Vec<Session>, r: u64, why: str) needs { std.sys.Process, pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Fs } {
+    let .Some(run) = d.runs.try_remove(r) else { return }
+    if !run.over && swarm_at(d, run.swarm) is .Some(k) {
+        let e = Event { ev: "failed", node: run.node.clone(), attempt: run.attempt, text: why.clone(), micros: d.swarms[k].plan.cap }
+        let _ = happen(mut d, k, e)
+    }
+    d.sweeps.push(run.swarm.clone())
+    remove_session(mut d, mut ss, run.sid)
+}
+
+/// A wrapper's terminal closed.
+priv fn node_over(mut d: Daemon, mut ss: Vec<Session>, sid: u32) needs { std.sys.Process, pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Fs } {
+    let .Some(r) = run_at(d, sid) else { remove_session(mut d, mut ss, sid); return }
+    if d.runs[r].over {
+        let _ = d.runs.try_remove(r)
+        remove_session(mut d, mut ss, sid)
+        return
+    }
+    let last = if index_of(ss.view_linear(), sid) is .Some(i) { last_lines(ss[i].term.format_plain(100), 10) } else { "" }
+    give_up(mut d, mut ss, r, "It stopped without an outcome. $last")
+}
+
+priv fn stop_late_runs(mut d: Daemon, mut ss: Vec<Session>) needs { std.sys.Process, pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Fs } {
+    let r: u64 = 0
+    while r < d.runs.len() {
+        if d.runs[r].due > std.perf.now_ns() { r += 1; continue }
+        let minutes = if swarm_at(d, d.runs[r].swarm) is .Some(k) { d.swarms[k].plan.minutes } else { 0 }
+        give_up(mut d, mut ss, r, "It was stopped after $minutes minutes, the most a run may take.")
+    }
+    let k: u64 = 0
+    while k < d.saving.len() { if d.saving[k].0 <= std.perf.now_ns() { let _ = d.saving.try_remove(k) } else { k += 1 } }
+}
+
+/// How long until a run has to be stopped.
+priv fn run_nap(d: Daemon) -> Option<u64> {
+    let first: Option<u64> = .None
+    for r in d.runs { if first is .Some(f) { first = .Some(std.num.min(f, r.due)) } else { first = .Some(r.due) } }
+    for (due, _) in d.saving { if first is .Some(f) { first = .Some(std.num.min(f, due)) } else { first = .Some(due) } }
+    let .Some(due) = first else { return .None }
+    let now = std.perf.now_ns()
+    .Some(if due > now + 1_000_000 { due - now } else { 1_000_000 })
+}
+
+/// Marks reports as taken once the conductor's connection has them, and keeps the ones it never got.
+priv fn settle_handed(mut d: Daemon, ss: [Session]) needs { std.sys.Fs } {
+    let h: u64 = 0
+    while h < d.handed.len() {
+        let fd = d.handed[h].0
+        let left: Option<u64> = .None
+        for c in d.clients { if c.fd == fd { left = .Some(c.tx.len()) } }
+        if left is .Some(n) && n > 0 { h += 1; continue }
+        if d.handed.try_remove(h) is .Some((_, r)) {
+            if left is .None { d.reports.push(r); nudge(mut d, ss) }
+            // If this can't be written the conductor hears it once more, which beats never.
+            else { let _ = append_log(d, r.swarm, Event { ev: "taken", at: d.wall }) }
+        }
+    }
+}
+
+/// What a wrapper may ask and say.
+priv fn node_call(mut d: Daemon, sid: u32, c: Call) -> Result<str, str> needs { std.sys.Fs } {
+    let gone = "This run was given up."
+    let .Some(r) = run_at(d, sid) else { return .Err(gone) }
+    let .Some(k) = swarm_at(d, d.runs[r].swarm) else { return .Err(gone) }
+    let .Some(i) = d.swarms[k].node_at(d.runs[r].node) else { return .Err(gone) }
+    if d.runs[r].over || d.swarms[k].stuck { return .Err(gone) }
+    let node = d.runs[r].node.clone()
+    let attempt = d.runs[r].attempt
+    if c.op == "node_job" {
+        let n = d.swarms[k].nodes[i].spec.clone()
+        return .Ok(std.json.encode(Job {
+            swarm: d.swarms[k].id.clone(), name: d.swarms[k].plan.name.clone(), node, attempt, repo: d.swarms[k].plan.repo.clone(),
+            base: d.swarms[k].nodes[i].base.clone(), given: d.swarms[k].nodes[i].given.clone(), failed: d.swarms[k].nodes[i].missing.clone(),
+            brief: n.brief.clone(), check: n.check.clone(), command: n.agent.clone(), cap: d.swarms[k].plan.cap,
+        }))
+    }
+    if c.op == "node_running" || c.op == "node_sealing" {
+        let ev = if c.op == "node_running" { "running" } else { "sealing" }
+        return if happen(mut d, k, Event { ev, node, attempt }) { .Ok("") } else { .Err(gone) }
+    }
+    if c.op == "node_done" {
+        let got: Option<Outcome> = try { .Some(std.json.decode<Outcome>(c.text)?) } catch { std.json.Bad { .. } => .None }
+        let .Some(o) = got else { return .Err("That outcome could not be read.") }
+        let good = o.why.is_empty() && is_commit(o.commit)
+        let text = if good { o.text.clone() } else if o.why.is_empty() { "It made no commit." } else { o.why.clone() }
+        let e = Event { ev: if good { "done" } else { "failed" }, node, attempt, commit: o.commit.clone(), text, micros: o.micros, denials: o.denials }
+        if !happen(mut d, k, e) { return .Err(gone) }
+        d.runs[r].over = true
+        d.runs[r].due = std.perf.now_ns() + TIDY_NS
+        return .Ok("")
+    }
+    .Err("Unknown request ${c.op}.")
+}
+
+pub fn is_commit(s: str) -> bool {
+    if s.len() != 40 && s.len() != 64 { return false }
+    for i in 0..s.len() { let b = s.byte(i); if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
+    true
+}
+
+/// What the `orchex swarm` command asks for.
+priv fn swarm_call(mut d: Daemon, mut ss: Vec<Session>, c: Call) -> Result<str, str> needs { std.sys.Process, pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Fs } {
+    if c.op == "swarm_run" {
+        let got: Option<Plan> = try { .Some(std.json.decode<Plan>(c.text)?) } catch { std.json.Bad { .. } => .None }
+        let .Some(p) = got else { return .Err("That plan could not be read.") }
+        let bad = plan_problem(p)
+        if !bad.is_empty() { return .Err(bad) }
+        if !is_commit(p.base) || !is_dir(p.repo) { return .Err("That is not a commit in a project.") }
+        let agents = load_agents(d.home, p.repo, d.path)
+        for n in mut p.nodes {
+            let command = match agents.find(n.agent) { .Ok(c) => c, .Err(why) => return .Err("${n.key}: $why") }
+            if harness_for(agents.harnesses, command).name != "claude" { return .Err("Swarms can only run Claude for now, and ${n.key} would run \"$command\".") }
+            n.agent = command
+        }
+        let .Some(n) = take_id(mut d) else { return .Err("Could not write to ${d.home}.") }
+        let id = "s$n"
+        let first = Event { ev: "created", at: d.wall, plan: .Some(p.clone()) }
+        let made = try { std.sys.Fs.make_dir_all(swarm_dir(d.home, id))?; true } catch { std.sys.IoError { .. } => false }
+        if !made || !append_log(d, id, first) { return .Err("Could not write to ${d.home}.") }
+        d.swarms.push(Swarm.new(id, p))
+        return .Ok(id)
+    }
+    if c.op == "swarm_swept" || c.op == "swarm_kept" {
+        let got: Option<Vec<Event>> = try { .Some(std.json.decode<Vec<Event>>(c.text)?) } catch { std.json.Bad { .. } => .None }
+        for e in got ?? [] {
+            if e.ev != "kept" || !(e.commit.is_empty() || is_commit(e.commit)) { continue }
+            let note = Event { ev: "kept", node: e.node.clone(), attempt: e.attempt, commit: e.commit.clone(), text: e.text.clone() }
+            if swarm_at(d, c.title) is .Some(k) { let _ = happen(mut d, k, note) }
+        }
+        if c.op == "swarm_swept" {
+            for k in 0..d.saving.len() { if d.saving[k].1 == c.title { let _ = d.saving.try_remove(k); break } }
+        }
+        return .Ok("")
+    }
+    if c.op == "swarm_cancel" {
+        let .Some(k) = swarm_at(d, c.text) else { return .Err("No swarm called ${c.text} is running.") }
+        if !happen(mut d, k, Event { ev: "cancelled" }) { return .Err("Could not write to ${d.home}.") }
+        let r: u64 = 0
+        while r < d.runs.len() {
+            if d.runs[r].swarm == c.text && !d.runs[r].over { give_up(mut d, mut ss, r, "The swarm was cancelled.") } else { r += 1 }
+        }
+        return .Ok("Cancelled ${c.text}.")
+    }
+    .Err("Unknown request ${c.op}.")
+}

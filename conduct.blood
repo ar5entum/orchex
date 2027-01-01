@@ -1,0 +1,101 @@
+/// What agents may ask of the daemon. The focus rule lives here, in code, so no prompt can talk
+/// its way past it.
+namespace orchex
+
+/// An agent's result, waiting for the conductor to take it.
+@derive(Eq, Show)
+pub struct Report { pub sid: u32, pub project: u32, pub text: str,
+    /// The build swarm it is from, or empty.
+    pub swarm: str = "" }
+
+/// Whether something in `project` may be touched while focused on `scope` (0 is Auto).
+pub fn in_scope(scope: u32, project: u32) -> bool { scope == 0 || scope == project }
+
+/// Takes the reports the conductor may see now and leaves the rest.
+pub fn take_reports(mut all: Vec<Report>, scope: u32) -> Vec<Report> {
+    let out: Vec<Report> = []
+    let keep: Vec<Report> = []
+    for r in all { if in_scope(scope, r.project) { out.push(r.clone()) } else { keep.push(r.clone()) } }
+    all = move keep
+    out
+}
+
+/// At most `max` bytes from the end of `s`, starting on a whole character.
+pub fn tail(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let at = s.len() - max
+    while at < s.len() && (s.byte(at) & 0xc0) == 0x80 { at += 1 }
+    s[at..s.len()].clone()
+}
+
+/// The last `count` lines of `text` that hold anything.
+pub fn last_lines(text: str, count: u64) -> str {
+    let lines: Vec<str> = []
+    for l in text.lines() { if !l.trim().is_empty() { lines.push(l.clone()) } }
+    let out = ""
+    let from = if lines.len() > count { lines.len() - count } else { 0 }
+    for i in from..lines.len() { out.push(lines[i]); out.push("\n") }
+    out
+}
+
+/// The longest session name the list has room for.
+pub const TITLE_MAX: u64 = 26
+
+/// A session name from the conductor's title: one short line, or empty.
+pub fn clean_title(title: str) -> str {
+    let out = ""
+    for word in title.split(" ") {
+        let clean = ""
+        for i in 0..word.len() { if word.byte(i) > 32 && word.byte(i) < 127 { clean.push(word[i..i + 1]) } }
+        if clean.is_empty() { continue }
+        if out.is_empty() { out = clean[0..std.num.min(clean.len(), TITLE_MAX)].clone() }
+        else if out.len() + 1 + clean.len() <= TITLE_MAX { out.push(" "); out.push(clean) }
+        else { break }
+    }
+    out
+}
+
+/// Whether `name` can be a new folder's name.
+pub fn is_folder_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || name.starts_with(".") || name.starts_with("-") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Which program a command runs, past any `env` and `NAME=value` in front: `pi`, `claude`, ...
+pub fn harness_of(command: str) -> str {
+    for word in command.split(" ") {
+        if word.is_empty() || word == "env" || word.contains("=") { continue }
+        return base_name(word)
+    }
+    ""
+}
+
+/// The last words of a brief to an agent without the report tool.
+pub const BRIEF_END: str = "sees only that reply."
+
+/// What an agent is told at the start of a task. `tool` is whether it has the report tool.
+pub fn brief(project: str, task: str, notes: str, tool: bool) -> str {
+    let out = "Task from the person's main chat in Orchex, for the project $project.\n\n${task.trim()}\n"
+    if !notes.trim().is_empty() { out.push("\nDecisions already made for this project:\n${notes.trim()}\n") }
+    out.push(if tool { "\nWhen it is finished or you are blocked, call the report tool once: what changed, what you decided, what is still open." }
+        else { "\nEnd with a short reply that stands on its own: what changed, what you decided, what is still open. The main chat $BRIEF_END" })
+    out
+}
+
+pub fn notes_path(home: str, dir: str) -> str { std.path.join(home, "notes/${claude_slug(dir)}.md") }
+
+pub fn status_word(s: SessionInfo) -> str {
+    if !s.alive { "exited" } else if s.status == "working" { "working" } else if s.status == "waiting" { "waiting for the person" } else { "idle" }
+}
+
+/// The name in the title a program gives its terminal, or empty when it is only the program's own.
+/// Claude Code puts what a conversation is about there, after a status mark.
+pub fn title_topic(title: str, h: Harness) -> str {
+    let t = clean_title(title)
+    if t == h.title || t == h.name { "" } else { t }
+}

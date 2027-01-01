@@ -1,0 +1,95 @@
+/// `orchex swarm`: starts, shows and cancels build swarms from a shell.
+namespace orchex
+
+priv const SWARM_USAGE: str = "orchex swarm run <file>     run the swarm in <file> on the git project you are in
+orchex swarm show           every swarm
+orchex swarm show <id>      one swarm: its nodes, commits and cost
+orchex swarm cancel <id>    stop a swarm; finished nodes keep their commits
+"
+
+pub fn swarm_command(home: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+{
+    let what = std.sys.Env.arg(1) ?? ""
+    let on = std.sys.Env.arg(2) ?? ""
+    let said: Result<str, str> = if what == "run" && !on.is_empty() { swarm_start(home, on) }
+        else if what == "show" { if on.is_empty() { .Ok(show_all(home)) } else { show_one(home, on) } }
+        else if what == "cancel" && !on.is_empty() { call_daemon(home, 0, Call { op: "swarm_cancel", text: on.clone() }) }
+        else { .Ok(SWARM_USAGE) }
+    match said {
+        .Ok(text) => { say(if text.ends_with("\n") { text } else { "$text\n" }); 0 }
+        .Err(why) => { std.sys.Stdio.eprintln("orchex swarm: $why"); 1 }
+    }
+}
+
+/// The plan a file describes, for the project in `dir`.
+pub fn plan_from(s: SwarmSpec, repo: str, base: str) -> Plan {
+    let nodes = s.nodes.clone()
+    for n in mut nodes { if n.agent.is_empty() { n.agent = s.agent.clone() } }
+    Plan { name: s.name.clone(), repo: repo.clone(), base: base.clone(), budget: to_micros(s.budget), cap: to_micros(s.per_attempt), minutes: s.minutes, slots: s.slots, nodes: move nodes }
+}
+
+priv fn swarm_start(home: str, file: str) -> Result<str, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock }
+{
+    // A swarm spends money, so the person starts it, not an agent.
+    let role = std.sys.Env.var("ORCHEX_ROLE") ?? ""
+    if role == "agent" || role == "conductor" { return .Err("only the person can start a swarm. Give them the command to run in a terminal.") }
+    let text = read_or_empty(file)
+    if text.is_empty() { return .Err("$file could not be read") }
+    let spec = match try std.json.decode<SwarmSpec>(text) { .Ok(s) => s, .Err(e) => return .Err("$file: $e") }
+    let .Ok(repo) = git(".", ["rev-parse", "--show-toplevel"]) else { return .Err("this folder is not in a git project. Swarms need one, because their results are commits.") }
+    let .Ok(base) = git(repo, ["rev-parse", "--verify", "HEAD"]) else { return .Err("this project has no commit yet to start from") }
+    let plan = plan_from(spec, repo, base)
+    let bad = plan_problem(plan)
+    if !bad.is_empty() { return .Err("$file: $bad") }
+    let .Some((fd, _)) = reach_daemon(home) else { return .Err("the background process did not start; see $home/daemon.log") }
+    sock_close(fd)
+    match call_daemon(home, 0, Call { op: "swarm_run", text: std.json.encode(plan) }) {
+        .Ok(id) => {
+            let out = "Started $id: ${plan.nodes.len()} nodes, at most $$${usd(plan.budget)}, from commit $base.\nFollow it with: orchex swarm show $id\n"
+            if git(repo, ["status", "--porcelain"]) is .Ok(dirty) && !dirty.is_empty() { out.push("This project has uncommitted changes, which the swarm does not see.\n") }
+            .Ok(out)
+        }
+        // What a daemon from before swarms says to a request that is from no session.
+        .Err(why) => .Err(if why == "There is no session 0." { "the running background process is from before swarms. Run orchex stop, which ends its sessions, then orchex." } else { why })
+    }
+}
+
+priv fn load_swarm(home: str, id: str) -> Option<Swarm> needs { std.sys.Fs } { replay(id, read_log(read_or_empty(log_path(home, id)))) }
+
+priv fn swarm_word(s: Swarm) -> str { if !s.ended { "running" } else if s.cancelled { "cancelled" } else { "ended" } }
+
+priv fn show_all(home: str) -> str needs { std.sys.Fs } {
+    let out = ""
+    for f in std.sys.Fs.list(std.path.join(home, "swarms")) ?? [] {
+        if !is_swarm_id(f.name) { continue }
+        let .Some(s) = load_swarm(home, f.name) else { out.push("${f.name}  its log is damaged or empty\n"); continue }
+        let good: u64 = 0
+        for n in s.nodes { if n.state is .Done { good += 1 } }
+        out.push("${s.id}  ${swarm_word(s)}  $good of ${s.nodes.len()} done  $$${usd(s.spent)} of $$${usd(s.plan.budget)}  ${s.plan.name}  (${base_name(s.plan.repo)})\n")
+    }
+    if out.is_empty() { "No swarms yet.\n" } else { out }
+}
+
+priv fn show_one(home: str, id: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    if !is_swarm_id(id) { return .Err("$id is not a swarm's id; they look like s12") }
+    let .Some(s) = load_swarm(home, id) else { return .Err("there is no readable swarm $id") }
+    let out = "${s.plan.name}: ${swarm_word(s)}, up to $$${usd(s.spent)} of $$${usd(s.plan.budget)} spent\nin ${s.plan.repo}, from ${s.plan.base}\n"
+    if !s.ended {
+        if connect(home) is .Some(fd) { sock_close(fd) } else { out.push("Orchex is not running. This goes on when you open it.\n") }
+    }
+    for n in s.nodes {
+        out.push("\n${n.spec.key}: ${n.state.word()}")
+        if n.attempt > 0 { out.push(", attempt ${n.attempt}, $$${usd(n.micros)}") }
+        out.push("\n")
+        if !n.base.is_empty() { out.push("  started from  ${n.base}\n") }
+        for g in n.given { if g.commit != n.base { out.push("  was shown     ${g.commit}  (${g.node})\n") } }
+        if !n.commit.is_empty() { out.push("  ${if n.state is .Done { "made        " } else { "left behind " }}  ${n.commit}\n") }
+        for l in n.result.lines() { out.push("  | $l\n") }
+        let kept = s.kept_by(n.spec.key).trim().clone()
+        if !kept.is_empty() { out.push("  $kept\n") }
+    }
+    out.push("\nThe commits are in the project's own git: git show <commit>\n")
+    .Ok(out)
+}
