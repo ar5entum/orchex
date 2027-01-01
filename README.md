@@ -8,6 +8,11 @@ like tmux, down to `ctrl+b`, and also from a phone over ssh.
 It is young, made by one person for their own use, and written in [Blood](https://blood-lang.org), a language that calls itself
 early pre-alpha. Expect rough edges.
 
+![Orchex starts an agent from one sentence, shows its worktree and change, merges it, and opens on a phone](docs/demo.gif)
+
+*One sentence starts an agent in its own worktree; its work is tested and merged when you say so; then the same session at phone size. Orchex,
+git and the merge are real. The main chat and the agent are scripted, and say so on screen.*
+
 ## Install
 
 You need:
@@ -396,6 +401,12 @@ without any real agent:
 - `python3 tools/tree_check.py ./orchex`: worktrees and merging, with real git
 - `python3 tools/harness_check.py ./orchex`: harnesses, doctor and the splash
 - `python3 tools/phone_check.py ./orchex`: phone sizes; needs tmux
+
+To record the demo again after a change to the interface, install [vhs](https://github.com/charmbracelet/vhs) (`brew install vhs`) and tmux, then run
+`blood build -o orchex && vhs docs/demo.tape` from the top of the repository. It takes about half a minute and writes `docs/demo.gif`. It runs in a throwaway home
+made by `tools/demo.py`, with a small example project and scripted agents, so it touches none of your sessions, uses no account and
+costs nothing. Each step waits for its text to appear, so a step that no longer works stops the recording instead of showing something
+wrong. Watch the result before you commit it.
 
 Themes are generated from NvChad's base46 by `tools/gen_themes.lua`.
 
