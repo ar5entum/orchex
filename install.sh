@@ -89,22 +89,39 @@ compiler() {
   die "clang 16 or newer is needed${major:+, this is $major}; $how, then this again"
 }
 
-# Sets COMMIT, and TREE where GitHub was asked.
+# Sets COMMIT, and TREE where GitHub's API says what it is.
 resolve() {
-  TREE=""
-  if printf '%s' "$REF" | grep -qE '^[0-9a-f]{40}$'; then COMMIT=$REF; return; fi
+  TREE="" COMMIT=""
   local code
-  code=$(get "https://api.github.com/repos/$REPO/commits/$REF" "$WORK/commit.json")
+  if printf '%s' "$REF" | grep -qE '^[0-9a-f]{40}$'; then COMMIT=$REF
+  else
+    # Where git itself asks: the API's answer can be a minute old, and would call an old commit the newest.
+    code=$(get "https://github.com/$REPO.git/info/refs?service=git-upload-pack" "$WORK/refs")
+    case "$code" in
+      200) ;;
+      000) die "could not reach github.com; check the connection and try again" ;;
+      *) die "GitHub answered $code when asked for $REF; try again later" ;;
+    esac
+    # A tag can be a thing of its own; the line with ^{} then has its commit.
+    COMMIT=$(tr '\000' '\n' <"$WORK/refs" | LC_ALL=C awk -v kind="$([ -n "$VERSION" ] && echo tags || echo heads)" -v ref="$REF" '
+      { sha = substr($1, length($1) - 39) }
+      $2 == "refs/" kind "/" ref { plain = sha }
+      $2 == "refs/" kind "/" ref "^{}" { peeled = sha }
+      END { print (peeled != "" ? peeled : plain) }')
+    [ -n "$COMMIT" ] || [ -n "$VERSION" ] || die "there is no branch called $REF in github.com/$REPO"
+  fi
+  code=$(get "https://api.github.com/repos/$REPO/commits/${COMMIT:-$REF}" "$WORK/commit.json")
+  if [ "$code" = 200 ]; then
+    COMMIT=$(sed -n 's/^  "sha": "\([0-9a-f]\{40\}\)".*/\1/p' "$WORK/commit.json" | head -1)
+    TREE=$(sed -n '/"tree": {/,/}/s/.*"sha": "\([0-9a-f]\{40\}\)".*/\1/p' "$WORK/commit.json" | head -1)
+    [ -n "$COMMIT" ] || die "GitHub's answer about $REF could not be read; try again later"
+    return
+  fi
   case "$code" in
-    200) ;;
-    404|422) die "there is no $KIND called $REF in github.com/$REPO" ;;
-    403|429) die "GitHub allows no more requests from this address for now; try again in an hour, or pass --version with a full 40-character commit" ;;
-    000) die "could not reach api.github.com; check the connection and try again" ;;
-    *) die "GitHub answered $code when asked for $REF; try again later" ;;
+    404|422) die "there is no commit or tag called $REF in github.com/$REPO" ;;
+    # With the whole commit known, the API is only needed for the closer check.
+    *) [ -n "$COMMIT" ] || die "GitHub answered $code when asked for $REF; try again in an hour, or pass the full 40-character commit" ;;
   esac
-  COMMIT=$(sed -n 's/^  "sha": "\([0-9a-f]\{40\}\)".*/\1/p' "$WORK/commit.json" | head -1)
-  TREE=$(sed -n '/"tree": {/,/}/s/.*"sha": "\([0-9a-f]\{40\}\)".*/\1/p' "$WORK/commit.json" | head -1)
-  [ -n "$COMMIT" ] || die "GitHub's answer about $REF could not be read; try again later"
 }
 
 # Downloads the commit into $WORK/src and makes sure it is that one, whole.
@@ -235,7 +252,6 @@ main() {
   PREFIX=${PREFIX%/}
   BIN="$PREFIX/bin" SHARE="$PREFIX/share/orchex"
   REF=${VERSION:-${BRANCH:-main}}
-  KIND=$([ -n "$VERSION" ] && echo "commit or tag" || echo branch)
   case "$REF" in -*|*..*|*[!A-Za-z0-9._/-]*) die "$REF can't be a commit, tag or branch" ;; esac
 
   WORK=$(mktemp -d "${TMPDIR:-/tmp}/orchex-install.XXXXXX") || die "could not make a temporary folder in ${TMPDIR:-/tmp}"

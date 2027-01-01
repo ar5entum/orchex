@@ -92,9 +92,12 @@ def broken():
         swap("*blood-lang.org*", "printf 503; exit"); code, said = h.run("--yes"); ok("so is one that can't be downloaded", code == 1 and one_line(said) and "HTTP 503" in said, said)
         code, said = h.typed(b"n"); ok("a no to Blood changes nothing", code == 1 and "nothing was changed" in said and h.files(".local") == before, said)
         os.makedirs(f"{h.dir}/.blood"); os.symlink(os.path.expanduser("~/.blood/toolchains"), f"{h.dir}/.blood/toolchains")
-        for what, match, body, says in (("a tarball of something else", "*codeload*", f'{curl} -sSL -o "$o" https://codeload.github.com/ar5entum/orchex/tar.gz/{OLD}; printf 200; exit', "is not commit"), ("a damaged one", "*codeload*", 'echo junk >"$o"; printf 200; exit', "damaged"), ("no network", "*", "exit 6", "could not reach"), ("GitHub's limit", "*api.github*", "printf 403; exit", "no more requests")):
+        for what, match, body, says in (("a tarball of something else", "*codeload*", f'{curl} -sSL -o "$o" https://codeload.github.com/ar5entum/orchex/tar.gz/{OLD}; printf 200; exit', "is not commit"), ("a damaged one", "*codeload*", 'echo junk >"$o"; printf 200; exit', "damaged"), ("no network", "*", "exit 6", "could not reach")):
             swap(match, body); code, said = h.run(); ok(f"{what} is refused", code == 1 and one_line(said) and says in said and h.files(".local") == before, said)
+        swap("*api.github*", "printf 403; exit"); code, said = h.run("--version", OLD[:7]); ok("at GitHub's limit a short commit is refused", code == 1 and one_line(said) and "full 40-character" in said, said)
+        code, said = h.run("--dry-run"); head = subprocess.run(["git", "ls-remote", "https://github.com/ar5entum/orchex", "refs/heads/main"], capture_output=True, text=True).stdout[:7]; ok("but the newest is still found, as git has it", code == 0 and f"commit {head} (" in said, said)
         os.remove(f"{h.dir}/stub/curl")
+        code, said = h.run("--dry-run", "--version", OLD[:7]); ok("a short commit is enough otherwise", code == 0 and OLD[:7] in said, said)
         for args, says in ((["--version", "nope-1"], "no commit or tag called nope-1"), (["--branch", "nope"], "no branch called nope"), (["--frob"], "no option --frob"), (["--prefix"], "needs a value"), (["--version", "a", "--branch", "b"], "not both"), (["--version", "x;rm"], "can't be")):
             code, said = h.run(*args); ok(f"{' '.join(args)}: {says}", code == 1 and one_line(said) and says in said, said)
         code, said = h.run(script=SCRIPT[:len(SCRIPT) * 3 // 4]); ok("half a script does nothing", h.files(".local") == before and "Updating" not in said, said)
