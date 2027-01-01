@@ -43,6 +43,10 @@ priv fn swarm_start(home: str, file: str) -> Result<str, str>
     let plan = plan_from(spec, repo, base)
     let bad = plan_problem(plan)
     if !bad.is_empty() { return .Err("$file: $bad") }
+    if swarm_limit(read_or_empty(config_path(home))) is .Some(most) {
+        if most == 0 { return .Err("swarm_budget in $home/config is not a sum in dollars, so nothing was started") }
+        if plan.budget > most { return .Err("$file asks for $$${usd(plan.budget)}, and swarm_budget in $home/config allows $$${usd(most)}") }
+    }
     let .Some((fd, _)) = reach_daemon(home) else { return .Err("the background process did not start; see $home/daemon.log") }
     sock_close(fd)
     match call_daemon(home, 0, Call { op: "swarm_run", text: std.json.encode(plan) }) {

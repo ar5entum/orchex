@@ -136,6 +136,7 @@ pub fn Ui.run_command(mut u: Ui, line: str) needs { std.sys.Fs } {
     }
     else if word == "isolate" { u.isolate(arg) }
     else if word == "setup" { u.setup(arg) }
+    else if word == "settings" { u.open_settings(arg) }
     else if word == "cancel" {
         if is_swarm_id(arg) { u.swarm = arg; u.start_mode(.ConfirmCancel) } else { u.notice = "which one? cancel s1, say; the command swarm lists them" }
     }
@@ -269,7 +270,7 @@ pub fn Ui.page_key(mut u: Ui, code: u32, mods: u8) {
 
 /// Sends `text` to the clipboard of the machine the person is at, through its terminal. There is no
 /// telling whether that terminal took it.
-priv fn Ui.to_clipboard(mut u: Ui, text: str) {
+pub fn Ui.to_clipboard(mut u: Ui, text: str) {
     if text.trim().is_empty() { u.notice = "nothing to copy"; return }
     let (code, whole) = clip_code(text)
     let n = text.trim().count("\n") + 1

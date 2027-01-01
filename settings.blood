@@ -1,0 +1,594 @@
+/// What can be set, where each value comes from, and changing the file without harming the rest of it.
+/// `orchex config` and the settings screen are two views of what is here.
+namespace orchex
+
+/// The settings that stand alone. `agent.<name>` and `project.<name>.<field>` are the others.
+pub const SETTINGS: [str; 12] = ["agent", "conductor", "root", "worktrees", "theme", "toggle_dark", "toggle_light", "seen",
+    "splash", "splash_seconds", "splash_quick_seconds", "swarm_budget"]
+pub const PROJECT_FIELDS: [str; 5] = ["agent", "worktrees", "setup", "setup_minutes", "test"]
+pub const SECTIONS: [str; 6] = ["general", "harnesses", "projects", "splash", "budgets", "problems"]
+
+/// One line of the config that sets something; `n` counts from 1.
+@derive(Eq, Show)
+pub struct Line { pub n: u64, pub key: str, pub val: str }
+
+/// Everything the values depend on, read at one moment.
+pub struct Desk {
+    pub home: str = "",
+    pub text: str = "",
+    pub lines: Vec<Line> = [],
+    pub harnesses: Vec<Harness> = [],
+    /// What is wrong in the harnesses file.
+    pub broken: Vec<str> = [],
+    /// The folders of the listed projects, and the names of all that were ever found.
+    pub dirs: Vec<str> = [],
+    pub found: Vec<str> = [],
+    pub themes: Vec<str> = [],
+    pub versions: str = "",
+    pub path: str = "",
+    pub user: str = "",
+    /// `ORCHEX_SPLASH`.
+    pub env_splash: str = "",
+}
+
+/// What enter does on a row.
+pub enum Act { Nothing, Switch, Write, Into(str), Copy(str), Model(str), Effort(str), Root(u64), NewRoot, NewAgent, Raw(u64) }
+
+/// One setting as it is shown.
+pub struct Setting {
+    pub label: str,
+    pub value: str = "",
+    /// Where the value is from, in a word: `built in`, `global:4`, `project:7` or `env`; empty for what is no setting.
+    pub from: str = "",
+    /// The same in full.
+    pub trace: str = "",
+    /// The line that sets it, or that would.
+    pub key: str = "",
+    /// What editing starts with, and what the up and down keys offer then.
+    pub edit: str = "",
+    pub picks: Vec<str> = [],
+    pub about: str = "",
+    pub when: str = "",
+    /// Something to know or to do about the value as it is now.
+    pub note: str = "",
+    pub bad: bool = false,
+    pub act: Act = Act.Nothing,
+}
+
+/// Something in the config that does not do what it seems to.
+@derive(Eq, Show)
+pub struct Problem { pub n: u64, pub raw: str, pub why: str,
+    /// Whether the line has no effect, so `orchex config` fails.
+    pub fatal: bool }
+
+pub fn config_path(home: str) -> str { std.path.join(home, "config") }
+
+pub fn lines_of(text: str) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let n: u64 = 0
+    for raw in text.lines() { n += 1; if config_line(raw) is .Some((key, val)) { out.push(Line { n, key, val }) } }
+    out
+}
+
+pub fn load_desk(home: str, dirs: Vec<str>, path: str, user: str, env_splash: str, themes: Vec<str>) -> Desk needs { std.sys.Fs } {
+    let text = read_or_empty(config_path(home))
+    let reg = read_harnesses(read_or_empty(harnesses_path(home)))
+    let found: Vec<str> = []
+    for l in read_or_empty(catalog_path(home)).lines() { if !l.is_empty() { found.push(base_name(l)) } }
+    for l in read_or_empty(std.path.join(home, "projects")).lines() { if !l.is_empty() { found.push(base_name(l)) } }
+    for d in dirs { found.push(base_name(d)) }
+    Desk {
+        home: home.clone(), lines: lines_of(text), text, harnesses: reg.list.clone(), broken: reg.problems.clone(), dirs: dirs.clone(), found: move found,
+        themes: themes.clone(), versions: read_or_empty(versions_path(home)), path: path.clone(), user: user.clone(), env_splash: env_splash.clone(),
+    }
+}
+
+/// The line that counts for `key`: the last one.
+pub fn Desk.line(d: Desk, key: str) -> Option<Line> {
+    let out: Option<Line> = .None
+    for l in d.lines { if l.key == key { out = .Some(l.clone()) } }
+    out
+}
+
+/// The value of the first of `keys` that is set, where it is from in a word and in full, and its key.
+/// A `project.` key is the project's own.
+pub fn Desk.traced(d: Desk, keys: Vec<str>, usual: str) -> (str, str, str, str) {
+    for k in keys {
+        if d.line(k) is .Some(l) {
+            let own = k.starts_with("project.")
+            return (l.val.clone(), "${if own { "project" } else { "global" }}:${l.n}", "${if own { "this project's own" } else { "global" }}, line ${l.n} of ${d.file()}: $k = ${l.val}", k.clone())
+        }
+    }
+    (usual.clone(), "built in", "built in; nothing in ${d.file()} sets it", "")
+}
+
+/// The config's path as a person writes it.
+pub fn Desk.file(d: Desk) -> str { short_path(config_path(d.home), d.user) }
+
+pub fn short_path(path: str, user: str) -> str { if !user.is_empty() && path.starts_with("$user/") { "~${path[user.len()..path.len()]}" } else { path.clone() } }
+
+/// The folder's line and the name's, in the order they count.
+pub fn Desk.project_keys(d: Desk, dir: str, field: str) -> Vec<str> { ["project.$dir.$field", "project.${base_name(dir)}.$field"] }
+
+/// The line to write for a project: the one that counts now, or else a new one under its name.
+pub fn Desk.project_target(d: Desk, dir: str, field: str) -> str {
+    for k in d.project_keys(dir, field) { if d.line(k) is .Some(_) { return k.clone() } }
+    project_line(dir, d.dirs, field)
+}
+
+/// Splits `project.<who>.<field>`. The name may have dots, a field has none.
+pub fn split_project(key: str) -> Option<(str, str)> {
+    if !key.starts_with("project.") { return .None }
+    let at: u64 = 0
+    for i in 8..key.len() { if key.byte(i) == '.' { at = i } }
+    if at <= 8 || at + 1 >= key.len() { return .None }
+    .Some((key[8..at].clone(), key[at + 1..key.len()].clone()))
+}
+
+/// How many letters have to change, go or come to make `a` into `b`.
+pub fn letters_apart(a: str, b: str) -> u64 {
+    let row: Vec<u64> = []
+    for j in 0..b.len() + 1 { row.push(j) }
+    for i in 0..a.len() {
+        let corner = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let up = row[j + 1]
+            let same: u64 = if a.byte(i) == b.byte(j) { 0 } else { 1 }
+            row[j + 1] = std.num.min(std.num.min(up, row[j]) + 1, corner + same)
+            corner = up
+        }
+    }
+    row[b.len()]
+}
+
+/// The one of `all` that `name` was probably meant to be, or empty.
+pub fn meant(name: str, all: Vec<str>) -> str {
+    let best = ""
+    let least = std.num.min(name.len() / 3 + 1, 3)
+    for x in all {
+        let n = letters_apart(name.lower(), x.lower())
+        if n <= least && (best.is_empty() || n < letters_apart(name.lower(), best.lower())) { best = x.clone() }
+    }
+    best
+}
+
+priv fn did_you_mean(name: str) -> str { if name.is_empty() { "" } else { "; did you mean $name?" } }
+
+/// Why there is no such setting, or empty.
+pub fn key_problem(key: str) -> str {
+    let all: Vec<str> = []
+    for s in SETTINGS { all.push(s.clone()) }
+    if all.contains(key) { return "" }
+    if key.starts_with("agent.") {
+        let name = key[6..key.len()].clone()
+        return if name.is_empty() || name.contains(" ") || name.contains(":") { "an agent's name can't be empty or have spaces or colons" } else { "" }
+    }
+    if key.starts_with("project.") {
+        let fields: Vec<str> = []
+        for f in PROJECT_FIELDS { fields.push(f.clone()) }
+        let .Some((who, field)) = split_project(key) else { return "a project's line is project.<name>.<setting>" }
+        if fields.contains(field) { return "" }
+        let near = meant(field, fields)
+        return "projects have no setting called $field${did_you_mean(if near.is_empty() { "" } else { "project.$who.$near" })}"
+    }
+    "there is no setting called $key${did_you_mean(meant(key, all))}"
+}
+
+/// A number such as `1.5` in thousandths.
+pub fn thousandths(text: str) -> Option<u64> {
+    let (whole, part, dot) = ("", "", false)
+    for c in text.chars() {
+        if c == '.' && !dot { dot = true; continue }
+        if c < '0' || c > '9' { return .None }
+        if dot { part.push_char(c) } else { whole.push_char(c) }
+    }
+    if whole.is_empty() && part.is_empty() { return .None }
+    if whole.len() > 9 { return .Some(1_000_000_000_000) }
+    .Some((std.text.parse_u64(if whole.is_empty() { "0" } else { whole }) ?? 0) * 1000 + (std.text.parse_u64("${part}000"[0..3]) ?? 0))
+}
+
+/// The dollars in `text` in millionths, if it is a sum more than nothing.
+pub fn dollars(text: str) -> Option<u64> {
+    let n = thousandths(if text.starts_with("$$") { text[1..text.len()].clone() } else { text.clone() }) ?? 0
+    if n == 0 { .None } else { .Some(n * 1000) }
+}
+
+/// What the config lets one swarm cost at most, in millionths; `.Some(0)` when it says something that is no sum.
+pub fn swarm_limit(config: str) -> Option<u64> {
+    let val = config_value(config, "swarm_budget")
+    if val.is_empty() { .None } else { .Some(dollars(val) ?? 0) }
+}
+
+/// Words the shell runs by itself, so there is no program to look for.
+priv const SHELL_WORDS: [str; 24] = [":", ".", "[", "cd", "echo", "eval", "exec", "export", "false", "for", "if", "printf", "pwd", "read", "set", "source", "test", "time", "trap", "true", "ulimit", "umask", "unset", "while"]
+
+/// The program in `cmd` that is not there, or empty. Looked for are the first word and the first after
+/// each `&&`; what the shell has to work out is taken on trust.
+pub fn lacking(cmd: str, dir: str, path: str) -> str needs { std.sys.Fs } {
+    let words: Vec<str> = []
+    for w in SHELL_WORDS { words.push(w.clone()) }
+    let parts = cmd.split(" && ")
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        // Inside quotes an `&&` is only text.
+        if i > 0 && (cmd.contains("'") || cmd.contains("\"")) { break }
+        let prog = program_of(part)
+        let plain = true
+        for c in ["$$", "'", "\"", "\\", "(", "`", "{", "*", "<", ">", ";", "|", "&"] { if prog.contains(c) { plain = false } }
+        if prog.is_empty() || !plain || words.contains(prog) || prog.starts_with("~") { continue }
+        let at = if prog.contains("/") && !prog.starts_with("/") { std.path.join(dir, prog) } else { prog.clone() }
+        if which(at, path) is .None { return prog }
+    }
+    ""
+}
+
+/// Why `val` means nothing to `key`, or empty. These are wrong wherever Orchex runs.
+pub fn Desk.value_problem(d: Desk, key: str, val: str) -> str {
+    if val.is_empty() { return "it has no value" }
+    if val.contains("\n") { return "it has to be one line" }
+    let (who, name) = split_project(key) ?? ("", key.clone())
+    if name == "worktrees" { return if val == "on" || val == "off" { "" } else { "worktrees is on or off, not $val" } }
+    if name == "splash" { return if val.lower() == "on" || val.lower() == "yes" || val == "1" || val.lower() == "true" || says_off(val) { "" } else { "splash is on or off, not $val" } }
+    if name == "splash_seconds" || name == "splash_quick_seconds" {
+        let .Some(n) = thousandths(val) else { return "$name is a number of seconds, such as 1.5, not $val" }
+        return if n > 10_000 { "$name is from 0 to 10 seconds" } else { "" }
+    }
+    if name == "setup_minutes" {
+        let n = std.text.parse_u64(val) ?? 0
+        return if n < 1 || n > 1440 { "setup_minutes is a whole number from 1 to 1440, not $val" } else { "" }
+    }
+    if name == "swarm_budget" { return if dollars(val) is .None { "swarm_budget is a sum in dollars, such as 5 or 2.50, not $val" } else { "" } }
+    if name == "theme" || name == "toggle_dark" || name == "toggle_light" {
+        return if d.themes.contains(val) { "" } else { "there is no theme called $val${did_you_mean(meant(val, d.themes))}" }
+    }
+    if name == "seen" { return if val == "dark" || val == "light" { "" } else { "seen is dark or light; Orchex writes it itself" } }
+    if name == "agent" || name == "conductor" || key.starts_with("agent.") {
+        if name == "agent" && !who.is_empty() && val == NO_DEFAULT { return "" }
+        let one = key.starts_with("agent.")
+        // An agent's line is judged as it would be with it in the file.
+        let agents = parse_agents(if one { set_config(d.text, [(key.clone(), val.clone())]) } else { d.text.clone() }, d.harnesses, "")
+        let asked = if one { key[6..key.len()].clone() } else { val.clone() }
+        if agents.find(asked) is .Err(why) {
+            let names: Vec<str> = []
+            for a in agents.list { names.push(a.name.clone()) }
+            return "$why${if why.starts_with("no agent called") { did_you_mean(meant(split_spec(val).0, names)) } else { "" }}"
+        }
+        if one && !val.contains(" ") && val.contains(":") && !val.contains("/") && !agents.knows(split_spec(val).0) { return "no harness or agent called ${split_spec(val).0}; write harness:model:effort" }
+        if name == "conductor" && agents.harness(val).conductor.is_empty() { return "the main chat has to run Pi for now; $val runs ${agents.harness(val).title}" }
+    }
+    ""
+}
+
+/// Why `val` can't work on this computer as it is now, or empty.
+pub fn Desk.here_problem(d: Desk, key: str, val: str) -> str needs { std.sys.Fs } {
+    let (who, name) = split_project(key) ?? ("", key.clone())
+    if name == "root" { return if is_dir(expand_home(val, d.user)) { "" } else { "there is no folder $val" } }
+    if (name == "setup" || name == "test") && val != "none" {
+        let dir = who.clone()
+        for x in d.dirs { if base_name(x) == who { dir = x.clone() } }
+        let prog = lacking(val, dir, d.path)
+        return if prog.is_empty() { "" } else { "there is no program $prog${if prog.contains("/") { " in $dir" } else { " on the PATH" }}" }
+    }
+    if name == "agent" || name == "conductor" || key.starts_with("agent.") {
+        if val == NO_DEFAULT { return "" }
+        let agents = parse_agents(if key.starts_with("agent.") { set_config(d.text, [(key.clone(), val.clone())]) } else { d.text.clone() }, d.harnesses, "")
+        return agents.gone(if key.starts_with("agent.") { key[6..key.len()].clone() } else { val }, d.path)
+    }
+    ""
+}
+
+/// The config with `key` set to `val`, or why that is refused. Every other line stays as it is.
+pub fn Desk.put(d: Desk, key: str, val: str) -> Result<str, str> needs { std.sys.Fs } {
+    for why in [key_problem(key), d.value_problem(key, val), d.here_problem(key, val)] { if !why.is_empty() { return .Err(why.clone()) } }
+    .Ok(set_config(d.text, [(key.clone(), val.clone())]))
+}
+
+/// `text` without the lines that set `key`.
+pub fn cut_config(text: str, key: str) -> str {
+    let out = ""
+    for raw in text.lines() { if !(config_line(raw) is .Some((k, _)) && k == key) { out.push(raw); out.push("\n") } }
+    out
+}
+
+/// `text` with line `n` replaced, or taken out when `by` is empty.
+pub fn swap_line(text: str, n: u64, by: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    for raw in text.lines() {
+        at += 1
+        if at != n { out.push(raw); out.push("\n") } else if !by.is_empty() { out.push(by); out.push("\n") }
+    }
+    out
+}
+
+/// The config with line `n` being `line`, or why that is refused. Empty takes the line out.
+pub fn Desk.rewrite(d: Desk, n: u64, line: str) -> Result<str, str> needs { std.sys.Fs } {
+    if line.trim().is_empty() { return .Ok(swap_line(d.text, n, "")) }
+    if line.trim().starts_with("#") { return .Ok(swap_line(d.text, n, line)) }
+    let .Some((key, val)) = config_line(line) else { return .Err("a line is key = value") }
+    let rest = Desk { text: swap_line(d.text, n, ""), home: d.home.clone(), harnesses: d.harnesses.clone(), dirs: d.dirs.clone(), themes: d.themes.clone(), path: d.path.clone(), user: d.user.clone() }
+    for why in [key_problem(key), rest.value_problem(key, val), rest.here_problem(key, val)] { if !why.is_empty() { return .Err(why.clone()) } }
+    .Ok(swap_line(d.text, n, line))
+}
+
+/// Writes the config, through a link if it is one: some keep theirs with their other dotfiles.
+pub fn write_config(home: str, text: str) -> bool needs { std.sys.Fs } {
+    let path = config_path(home)
+    save_text(std.sys.Fs.resolve(path) ?? path, text)
+}
+
+/// Every line that does not do what it seems to, in the order of the file.
+pub fn Desk.problems(d: Desk) -> Vec<Problem> needs { std.sys.Fs } {
+    let out: Vec<Problem> = []
+    let n: u64 = 0
+    for raw in d.text.lines() {
+        n += 1
+        let line = raw.trim().clone()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let .Some((key, val)) = config_line(raw) else {
+            out.push(Problem { n, raw: raw.clone(), why: if line.contains("=") { "it needs a name and a value around the =" } else { "it has no =, so it sets nothing" }, fatal: true })
+            continue
+        }
+        let why = key_problem(key)
+        if why.is_empty() { why = d.value_problem(key, val) }
+        if why.is_empty() && !key.starts_with("agent.") && !key.ends_with(".setup") && !key.ends_with(".test") && val.contains(" #") { why = "a comment needs a line of its own; here it is part of the value" }
+        if !why.is_empty() { out.push(Problem { n, raw: raw.clone(), why, fatal: true }); continue }
+        if key != "root" && d.line(key) is .Some(l) && l.n != n { out.push(Problem { n, raw: raw.clone(), why: "line ${l.n} sets $key again, and the last one counts", fatal: false }); continue }
+        if split_project(key) is .Some((who, _)) && !d.found.contains(who) && !(who.starts_with("/") && is_dir(who)) {
+            let near = meant(who, d.found)
+            out.push(Problem { n, raw: raw.clone(), why: "Orchex knows no project called $who${did_you_mean(near)}", fatal: !near.is_empty() })
+            continue
+        }
+        why = d.here_problem(key, val)
+        if !why.is_empty() { out.push(Problem { n, raw: raw.clone(), why, fatal: false }) }
+    }
+    out
+}
+
+// The rows of each section.
+
+priv const AT_ONCE: str = "at once"
+priv const NEXT_SESSION: str = "from the next session you start"
+
+priv fn Desk.row(d: Desk, label: str, keys: Vec<str>, usual: str, about: str, when: str) -> Setting {
+    let (value, from, trace, _) = d.traced(keys, usual)
+    Setting { label: label.clone(), edit: if from == "built in" { "" } else { value.clone() }, value, from, trace, key: keys[keys.len() - 1].clone(), about: about.clone(), when: when.clone(), act: Act.Write }
+}
+
+priv fn Desk.agent_names(d: Desk) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in parse_agents(d.text, d.harnesses, "").list { out.push(a.name.clone()) }
+    out
+}
+
+pub fn Desk.general(d: Desk) -> Vec<Setting> needs { std.sys.Fs } {
+    let agents = parse_agents(d.text, d.harnesses, "")
+    let agent = d.row("agent", ["agent"], DEFAULT_AGENT, "What new sessions run: an agent, or harness:model:effort.", NEXT_SESSION)
+    agent.picks = d.agent_names()
+    agent.note = agents.gone(agent.value, d.path)
+    let main = d.row("main chat", ["conductor"], DEFAULT_CONDUCTOR, "What the main chat runs. It has to be a Pi agent.", "when the main chat next starts: close it with ctrl+b x and press enter there")
+    for a in agents.list { if !agents.harness(a.name).conductor.is_empty() { main.picks.push(a.name.clone()) } }
+    main.note = agents.gone(main.value, d.path)
+    let trees = d.row("worktrees", ["worktrees"], "on", "Whether each session gets its own copy of the project. A project can differ.", NEXT_SESSION)
+    trees.act = Act.Switch
+    let out: Vec<Setting> = [agent, main, trees]
+    for (label, key, usual, about, when) in [("theme", "theme", "blood", "The colours. ctrl+b t shows them as you choose.", AT_ONCE),
+        ("dark theme", "toggle_dark", "blood", "What ctrl+b T and a dark desktop change to.", AT_ONCE), ("light theme", "toggle_light", "blood_light", "What ctrl+b T and a light desktop change to.", AT_ONCE)] {
+        let r = d.row(label, [key.clone()], usual, about, when)
+        r.picks = d.themes.clone()
+        out.push(r)
+    }
+    let folders = "Where projects are looked for. New ones go in the first."
+    let any = false
+    for l in d.lines { if l.key == "root" {
+        any = true
+        out.push(Setting { label: "code folder", value: l.val.clone(), from: "global:${l.n}", trace: "global, line ${l.n} of ${d.file()}: root = ${l.val}", key: "root", edit: l.val.clone(), about: folders.clone(), when: "when you next open Orchex: ctrl+b d, then orchex",
+            note: d.here_problem("root", l.val), act: Act.Root(l.n) })
+    } }
+    if !any { for r in code_roots(d.text, d.user) { out.push(Setting { label: "code folder", value: short_path(r, d.user), from: "built in", trace: "built in: a usual folder that exists. Adding one of your own replaces these", key: "root", about: folders.clone(), act: Act.NewRoot, when: "when you next open Orchex: ctrl+b d, then orchex" }) } }
+    out.push(Setting { label: "add a folder", value: "", key: "root", about: "Type a folder, such as ~/work.", when: "when you next open Orchex: ctrl+b d, then orchex", act: Act.NewRoot })
+    out
+}
+
+/// The model and effort `agent.<name>` gives a harness, or `.None` where it is a command line of its own.
+pub fn Desk.tuning(d: Desk, name: str) -> Option<(str, str)> {
+    let .Some(l) = d.line("agent.$name") else { return .Some(("", "")) }
+    let (base, model, effort) = split_spec(l.val)
+    if base == name { .Some((model, effort)) } else { .None }
+}
+
+/// The line for a harness with this model and effort; empty for neither.
+pub fn tuned_line(name: str, model: str, effort: str) -> str {
+    if effort.is_empty() && !model.contains(":") { if model.is_empty() { "" } else { "$name:$model" } } else { "$name:$model:$effort" }
+}
+
+/// `installed` with its version, where that is known, or `not installed`; and where the program is.
+pub fn Desk.installed(d: Desk, h: Harness) -> (bool, str, str) needs { std.sys.Fs } {
+    if !h.missing(h.command, d.path).is_empty() { return (false, "not installed", "there is no ${program_of(h.command)} on the PATH") }
+    let at = which(program_of(h.command), d.path) ?? program_of(h.command)
+    let known = config_value(d.versions, h.name)
+    if !known.is_empty() && config_value(d.versions, "${h.name}.program") == stamp_of(at) { (true, "installed, $known", at) } else { (true, "installed", at) }
+}
+
+/// The model of a harness, or its effort.
+priv fn Desk.tuned_row(d: Desk, h: Harness, model: bool, val: str) -> Setting {
+    let key = "agent.${h.name}"
+    let (_, from, trace, _) = d.traced([key.clone()], "")
+    let (what, template) = if model { ("a model", h.model.clone()) } else { ("an effort", h.effort.clone()) }
+    let out = Setting { label: if model { "  model" } else { "  effort" }, key, edit: val.clone(), when: NEXT_SESSION }
+    if template.is_empty() {
+        out.value = "set in its own config"
+        out.about = "${h.title} takes none when it starts."
+        return out
+    }
+    out.act = if model { .Model(h.name.clone()) } else { .Effort(h.name.clone()) }
+    out.about = "Whatever ${h.title} itself takes as $what. Empty leaves it to ${h.title}."
+    if val.is_empty() {
+        out.value = "default"
+        out.from = "built in"
+        out.trace = "${h.title} decides; nothing in ${d.file()} sets it"
+    } else {
+        out.value = val.clone()
+        out.from = from
+        out.trace = trace
+    }
+    out
+}
+
+pub fn Desk.harness_rows(d: Desk) -> Vec<Setting> needs { std.sys.Fs } {
+    let out: Vec<Setting> = []
+    for h in d.harnesses {
+        let (there, state, at) = d.installed(h)
+        out.push(Setting { label: h.title.clone(), value: state, trace: if there { short_path(at, d.user) } else { at }, bad: !there,
+            note: if there { "" } else if h.install.is_empty() { "Its entry has no install command." } else { "To install it: ${h.install}" }, about: "Called ${h.name} in the config.",
+            act: if there || h.install.is_empty() { Act.Nothing } else { Act.Copy(h.install.clone()) } })
+        let key = "agent.${h.name}"
+        if d.tuning(h.name) is .Some((model, effort)) {
+            out.push(d.tuned_row(h, true, model))
+            out.push(d.tuned_row(h, false, effort))
+        } else {
+            let r = d.row("  command", [key.clone()], "", "A command line of your own, so its model and effort are in it.", NEXT_SESSION)
+            out.push(r)
+        }
+    }
+    let mine: Vec<str> = []
+    for l in d.lines {
+        if !l.key.starts_with("agent.") || mine.contains(l.key) { continue }
+        let name = l.key[6..l.key.len()].clone()
+        let is_harness = false
+        for h in d.harnesses { if h.name == name { is_harness = true } }
+        if is_harness { continue }
+        mine.push(l.key.clone())
+        let r = d.row(name, [l.key.clone()], "", "An agent of yours: harness:model:effort, or a command line.", NEXT_SESSION)
+        r.note = parse_agents(d.text, d.harnesses, "").gone(name, d.path)
+        out.push(r)
+    }
+    out.push(Setting { label: "add an agent", about: "Type name = harness:model:effort, such as quick = codex:gpt-5.5:low.", when: NEXT_SESSION, act: Act.NewAgent })
+    out
+}
+
+/// The projects, each with what is its own.
+pub fn Desk.project_list(d: Desk) -> Vec<Setting> {
+    let out: Vec<Setting> = []
+    for dir in d.dirs {
+        let own: Vec<str> = []
+        for f in PROJECT_FIELDS { let (_, from, _, _) = d.traced(d.project_keys(dir, f), ""); if from != "built in" { own.push(f.clone()) } }
+        out.push(Setting { label: base_name(dir), value: if own.len() == 0 { "as usual" } else { "own ${std.text.join(own, ", ")}" }, trace: short_path(dir, d.user), about: "Enter shows this project's settings.", act: Act.Into(dir.clone()) })
+    }
+    if out.len() == 0 { out.push(Setting { label: "no projects yet", about: "ctrl+b a adds one." }) }
+    out
+}
+
+pub fn Desk.project_rows(d: Desk, dir: str) -> Vec<Setting> needs { std.sys.Fs } {
+    let ways = d.project_keys(dir, "agent")
+    ways.push("agent")
+    let folders = d.project_keys(dir, "worktrees")
+    folders.push("worktrees")
+    let agents = load_agents(d.home, dir, d.path)
+    let agent = d.row("agent", ways, DEFAULT_AGENT, "What new sessions here run: an agent, or harness:model:effort.", NEXT_SESSION)
+    agent.picks = d.agent_names()
+    if agent.value == NO_DEFAULT { let (v, from, trace, _) = d.traced(["agent"], DEFAULT_AGENT); agent.value = v; agent.from = from; agent.trace = "$trace (this project's line says default)" }
+    agent.note = agents.passed_over()
+    if !agents.skipped.is_empty() { agent.value = agents.default.clone() }
+    let trees = d.row("worktrees", folders, "on", "Whether each session here gets its own copy of the project.", NEXT_SESSION)
+    trees.act = Act.Switch
+    let setup = d.row("setup", d.project_keys(dir, "setup"), "asks", "What each new worktree runs first, such as npm ci; none for nothing.", "from the next new worktree")
+    let minutes = d.row("setup minutes", d.project_keys(dir, "setup_minutes"), "10", "How long setup may take, 1 to 1440.", "from the next new worktree")
+    let check = d.row("test", d.project_keys(dir, "test"), "asks", "What has to pass before a merge, such as npm test; none merges untested.", "from the next merge")
+    let out: Vec<Setting> = [agent, trees, setup, minutes, check]
+    for i in 0..out.len() {
+        let f = PROJECT_FIELDS[i].clone()
+        out[i].key = d.project_target(dir, f)
+        if out[i].note.is_empty() && out[i].from.starts_with("project") { out[i].note = d.here_problem(out[i].key, out[i].value) }
+        // What is inherited is not this project's to edit; typing makes a line of its own.
+        if !out[i].from.starts_with("project") { out[i].edit = "" }
+    }
+    out
+}
+
+pub fn Desk.splash_rows(d: Desk) -> Vec<Setting> {
+    let again = "when you next open Orchex: ctrl+b d, then orchex"
+    let on = d.row("splash", ["splash"], "on", "The wordmark that plays when Orchex opens.", again)
+    on.value = if says_off(on.value) { "off" } else { "on" }
+    on.act = Act.Switch
+    if says_off(d.env_splash) {
+        on.value = "off"
+        on.from = "env"
+        on.trace = "the environment: ORCHEX_SPLASH=${d.env_splash}, which comes before the file"
+        on.note = "Unset ORCHEX_SPLASH for the file to count."
+    }
+    let full = d.row("seconds", ["splash_seconds"], "1.5", "How long it stays, 0 to 10. 0 is the same as off.", again)
+    let quick = d.row("quick seconds", ["splash_quick_seconds"], "0.6", "How long when the last one was under a minute ago; 0 for none then.", again)
+    if (thousandths(quick.value) ?? 600) > (thousandths(full.value) ?? 1500) { quick.note = "It is never longer than seconds, so it is ${full.value}." }
+    [on, full, quick]
+}
+
+pub fn Desk.budget_rows(d: Desk) -> Vec<Setting> {
+    let most = d.row("swarm, at most", ["swarm_budget"], "no limit", "The most dollars a swarm's file may ask for. One that asks for more is refused.", "from the next orchex swarm run")
+    if most.from != "built in" { most.value = "$$${most.value}" }
+    [most,
+        Setting { label: "a swarm's own", value: "in its file", about: "budget, per_attempt, minutes and slots are in the file orchex swarm run takes.", trace: "not a setting" },
+        Setting { label: "runs at once", value: "$MAX_RUNS", from: "built in", about: "For all swarms together.", trace: "built in, and not a setting" },
+        Setting { label: "sessions", value: "not limited", about: "Orchex can't limit what ordinary sessions spend. Their own programs and accounts do.", trace: "not a setting" }]
+}
+
+pub fn Desk.problem_rows(d: Desk) -> Vec<Setting> needs { std.sys.Fs } {
+    let out: Vec<Setting> = []
+    for p in d.problems() {
+        out.push(Setting { label: "line ${p.n}", value: p.raw.trim().clone(), from: if p.fatal { "no effect" } else { "check" }, trace: p.why.clone(), edit: p.raw.trim().clone(), about: "Enter corrects the line, x takes it out.", when: AT_ONCE, bad: p.fatal, act: Act.Raw(p.n) })
+    }
+    for b in d.broken { out.push(Setting { label: "harnesses", value: b.clone(), from: "no effect", trace: "$b, in ${short_path(harnesses_path(d.home), d.user)}", about: "This one is mended in that file.", bad: true }) }
+    if out.len() == 0 { out.push(Setting { label: "none", about: "Every line in ${d.file()} is understood." }) }
+    out
+}
+
+/// The rows of a section; `project` is the folder of the one being looked at, if any.
+pub fn Desk.rows(d: Desk, section: str, project: str) -> Vec<Setting> needs { std.sys.Fs } {
+    if section == "general" { d.general() } else if section == "harnesses" { d.harness_rows() } else if section == "splash" { d.splash_rows() }
+    else if section == "budgets" { d.budget_rows() } else if section == "problems" { d.problem_rows() }
+    else if project.is_empty() { d.project_list() } else { d.project_rows(project) }
+}
+
+/// `orchex config`: every setting as it counts now and where it is from. 1 when a line has no effect.
+pub fn config_command(home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let (path, user) = (std.sys.Env.var("PATH") ?? "", std.sys.Env.var("HOME") ?? "")
+    learn_versions(home, path)
+    let dirs: Vec<str> = []
+    for l in read_or_empty(std.path.join(home, "projects")).lines() { if !l.is_empty() { dirs.push(l.clone()) } }
+    let themes: Vec<str> = []
+    for t in all_themes() { themes.push(t.name.clone()) }
+    let d = load_desk(home, dirs, path, user, std.sys.Env.var("ORCHEX_SPLASH") ?? "", themes)
+    let out = "${d.file()}${if d.text.is_empty() { " (not there, or empty)" } else { "" }}\n"
+    for s in SECTIONS {
+        if s == "problems" { continue }
+        if s != "projects" { out.push("\n$s\n${table(d.rows(s, ""))}"); continue }
+        for dir in d.dirs { out.push("\nproject ${base_name(dir)}, ${short_path(dir, d.user)}\n${table(d.rows(s, dir))}") }
+    }
+    say(out)
+    let (bad, notes) = ("", "")
+    for p in d.problems() { let line = "  line ${p.n}: ${p.raw.trim()}\n      ${p.why}\n"; if p.fatal { bad.push(line) } else { notes.push(line) } }
+    for b in d.broken { bad.push("  ${short_path(harnesses_path(home), user)}: $b\n") }
+    if !notes.is_empty() { say("\nworth a look\n$notes") }
+    if !bad.is_empty() { std.sys.Stdio.eprintln("\nno effect as written\n${bad.trim_end()}"); return 1 }
+    0
+}
+
+priv fn table(rows: Vec<Setting>) -> str {
+    let out = ""
+    for r in rows {
+        if r.act is .NewAgent || (r.act is .NewRoot && r.value.is_empty()) { continue }
+        // By the name it has in the file, where it has one of its own.
+        let name = if r.act is .Write || r.act is .Switch || r.act is .Root(_) || r.act is .NewRoot { if split_project(r.key) is .Some((_, field)) { field } else { r.key.clone() } } else { r.label.clone() }
+        out.push("  ${pad(name, 20)} ${pad(r.value, 26)} ${r.from}".trim_end())
+        out.push("\n")
+        if !r.note.is_empty() { out.push("      ${r.note}\n") }
+    }
+    out
+}
+
+priv fn pad(s: str, w: u64) -> str {
+    let out = s.clone()
+    while std.text.str_width(out) < w { out.push(" ") }
+    out
+}

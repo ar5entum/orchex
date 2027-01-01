@@ -1,6 +1,6 @@
 namespace orchex
 
-priv fn plain_ui(cols: u64, rows: u64) -> Ui {
+pub fn plain_ui(cols: u64, rows: u64) -> Ui {
     Ui {
         sock: -1, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), home: "",
         state: State {
@@ -110,7 +110,7 @@ priv fn working_ui(cols: u64, rows: u64, shells: Vec<SessionInfo>) -> Ui {
     u
 }
 
-priv fn press(mut u: Ui, code: u32, mods: u8) needs { std.sys.Fs } { u.key(code, mods, terminal.KEY_PRESS, 0) }
+pub fn press(mut u: Ui, code: u32, mods: u8) needs { std.sys.Fs } { u.key(code, mods, terminal.KEY_PRESS, 0) }
 
 priv fn prefix(mut u: Ui, code: u32) needs { std.sys.Fs } { press(mut u, 'b', terminal.MOD_CTRL); press(mut u, code, 0) }
 

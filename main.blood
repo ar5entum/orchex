@@ -12,6 +12,7 @@ orchex resolve <name>     have its session sort out conflicts
 orchex discard <name>     throw a session's work away, keeping it as a commit
 orchex doctor     which agent programs are installed, and their versions
 orchex doctor <name>    try one: asks it for one word, which its own account pays for
+orchex config     every setting, where it is from, and lines that have no effect
 orchex size       check this terminal, when the screen looks wrong
 "
 
@@ -41,6 +42,8 @@ priv fn run() -> u8
         return 0
     }
     if arg == "doctor" { return doctor(home, std.sys.Env.arg(1) ?? "") }
+    if arg == "config" { return config_command(home) }
+    if arg == "versions" { learn_versions(home, std.sys.Env.var("PATH") ?? ""); return 0 }
     if arg == "scan" { return if scan_to_catalog(home) { 0 } else { 1 } }
     if arg == "node" { return run_node(home) }
     if arg == "enter" { return enter_tree(home, std.sys.Env.arg(1) ?? "", std.sys.Env.arg(2) ?? "", std.sys.Env.arg(3) ?? "", std.sys.Env.arg(4) ?? "") }

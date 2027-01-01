@@ -1,0 +1,310 @@
+/// The settings screen: sections on the left, their settings on the right, and under them where the
+/// chosen one is from. Where there is no room for both, they take turns.
+namespace orchex
+
+/// Where the person is in it.
+pub struct Panel {
+    /// In `SECTIONS`.
+    section: u64 = 0,
+    /// The folder of the project being looked at, or empty for the list of them.
+    project: str = "",
+    /// Whether the keys move in the settings, not in the sections.
+    within: bool = false,
+    row: u64 = 0,
+    editing: bool = false,
+    rows: Vec<Setting> = [],
+    /// How many lines of the config have no effect.
+    bad: u64 = 0,
+    /// Why the last thing typed was refused, or what was saved.
+    why: str = "",
+    said: str = "",
+    /// Whether harness versions should be looked up, which the main loop does.
+    learn: bool = false,
+    /// When the files were last read.
+    read_at: u64 = 0,
+}
+
+/// The least width inside the box for the sections to stay beside the settings.
+priv const BESIDE: u64 = 54
+priv const SECTION_W: u64 = 13
+/// The files can change behind the screen: a version is found, or the person edits them.
+pub const PANEL_NS: u64 = 1_000_000_000
+
+pub fn Ui.open_settings(mut u: Ui, at: str) needs { std.sys.Fs } {
+    u.panel = Panel { learn: true }
+    u.start_mode(.Settings)
+    let want = at.trim().lower()
+    if !want.is_empty() {
+        for i in 0..SECTIONS.len() { if SECTIONS[i].starts_with(want) { u.panel.section = i; u.panel.within = true } }
+        if !u.panel.within { u.panel.why = "there is no section $want" }
+    }
+    u.read_panel()
+}
+
+priv fn Ui.desk(u: Ui) -> Desk needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    for p in u.state.projects { dirs.push(p.dir.clone()) }
+    let themes: Vec<str> = []
+    for t in u.themes { themes.push(t.name.clone()) }
+    load_desk(u.home, dirs, u.path, u.user, u.env_splash, themes)
+}
+
+/// Reads the files again and works out the rows.
+pub fn Ui.read_panel(mut u: Ui) needs { std.sys.Fs } {
+    let d = u.desk()
+    u.panel.rows = d.rows(SECTIONS[u.panel.section], u.panel.project)
+    u.panel.bad = d.broken.len()
+    for p in d.problems() { if p.fatal { u.panel.bad += 1 } }
+    u.panel.row = std.num.min(u.panel.row, u.panel.rows.len() - 1)
+    u.panel.read_at = u.now
+}
+
+priv fn Ui.move_panel(mut u: Ui, down: bool, around: bool) needs { std.sys.Fs } {
+    let n = if u.panel.within { u.panel.rows.len() } else { SECTIONS.len() }
+    let at = if u.panel.within { u.panel.row } else { u.panel.section }
+    let next = if down { if at + 1 < n { at + 1 } else if around { 0 } else { at } } else if at > 0 { at - 1 } else { 0 }
+    if u.panel.within { u.panel.row = next } else if next != at { u.panel.section = next; u.panel.project = ""; u.panel.row = 0; u.read_panel() }
+}
+
+/// One level up; out of the sections closes it.
+priv fn Ui.panel_back(mut u: Ui) needs { std.sys.Fs } {
+    if !u.panel.within { u.mode = .Normal; return }
+    if u.panel.project.is_empty() { u.panel.within = false; return }
+    let was = u.panel.project.clone()
+    u.panel.project = ""
+    u.panel.row = 0
+    u.read_panel()
+    for i in 0..u.panel.rows.len() { if u.panel.rows[i].act is .Into(dir) && dir == was { u.panel.row = i } }
+}
+
+pub fn Ui.settings_key(mut u: Ui, code: u32, mods: u8) needs { std.sys.Fs } {
+    if u.panel.editing { u.settings_edit(code, mods); return }
+    u.panel.why = ""
+    u.panel.said = ""
+    let small = u.small()
+    if code == terminal.KEY_ESCAPE || code == 'q' { u.mode = .Normal }
+    else if code == terminal.KEY_DOWN || code == 'j' { u.move_panel(true, false) }
+    else if small && colons_in(code) > 0 { u.move_panel(true, true) }
+    else if code == terminal.KEY_UP || code == 'k' { u.move_panel(false, false) }
+    else if code == terminal.KEY_LEFT || code == 'h' { if u.panel.within { u.panel_back() } }
+    else if code == terminal.KEY_BACKSPACE { u.panel_back() }
+    else if !u.panel.within {
+        if code == terminal.KEY_RIGHT || code == 'l' || code == terminal.KEY_ENTER { u.panel.within = true; u.panel.row = 0 }
+    }
+    else if code == terminal.KEY_ENTER { u.act_on_row() }
+    else if code == terminal.KEY_RIGHT || code == 'l' { if u.panel.rows[u.panel.row].act is .Into(_) { u.act_on_row() } }
+    else if code == 'x' { u.unset_row() }
+}
+
+/// What enter does on the chosen row: looks into it, flips it, or starts typing in it.
+priv fn Ui.act_on_row(mut u: Ui) needs { std.sys.Fs } {
+    let r = u.panel.rows[u.panel.row].clone()
+    match r.act {
+        .Nothing => u.panel.why = "there is nothing to change here"
+        .Into(dir) => { u.panel.project = dir; u.panel.row = 0; u.read_panel() }
+        .Copy(text) => { u.to_clipboard(text); u.panel.said = "the command is on the clipboard, if your terminal allows it: $text" }
+        .Switch => if r.from == "env" { u.panel.why = r.note } else { u.put_setting(r.key, if r.value == "off" { "on" } else { "off" }) }
+        _ => { u.panel.editing = true; u.input = r.edit }
+    }
+}
+
+priv fn Ui.settings_edit(mut u: Ui, code: u32, mods: u8) needs { std.sys.Fs } {
+    u.panel.why = ""
+    let picks = u.panel.rows[u.panel.row].picks.clone()
+    if code == terminal.KEY_ESCAPE || (code == terminal.KEY_BACKSPACE && u.input.is_empty()) { u.panel.editing = false; u.input = ""; return }
+    if code == terminal.KEY_UP || code == terminal.KEY_DOWN {
+        if picks.len() == 0 { return }
+        let at: Option<u64> = .None
+        for i in 0..picks.len() { if picks[i] == u.input { at = .Some(i) } }
+        let n = picks.len()
+        let next = if at is .Some(i) { if code == terminal.KEY_DOWN { (i + 1) % n } else { (i + n - 1) % n } } else { 0 }
+        u.input = picks[next].clone()
+        return
+    }
+    if code == terminal.KEY_TAB {
+        for p in picks { if p.starts_with(u.input) { u.input = p.clone(); return } }
+        return
+    }
+    if u.edit(code, mods) { u.save_row() }
+}
+
+/// Saves what was typed in the chosen row, or says why not and leaves it to be corrected.
+priv fn Ui.save_row(mut u: Ui) needs { std.sys.Fs } {
+    let r = u.panel.rows[u.panel.row].clone()
+    let val = u.input.trim().clone()
+    if val == r.edit { u.panel.editing = false; u.input = ""; return }
+    match r.act {
+        .Write => if val.is_empty() { u.panel.why = "type a value; to take the line out, leave with esc and press x" } else { u.put_setting(r.key, val) }
+        .Model(name) => { let (_, effort) = u.desk().tuning(name) ?? ("", ""); u.tune(name, val, effort) }
+        .Effort(name) => { let (model, _) = u.desk().tuning(name) ?? ("", ""); u.tune(name, model, val) }
+        .NewAgent => {
+            if config_line(val) is .Some((name, spec)) { u.put_setting("agent.$name", spec) } else { u.panel.why = "write name = harness:model:effort" }
+        }
+        .NewRoot => {
+            let d = u.desk()
+            let why = d.here_problem("root", val)
+            if !why.is_empty() { u.panel.why = why; return }
+            u.write_settings("${d.text}${if d.text.is_empty() || d.text.ends_with("\n") { "" } else { "\n" }}root = $val\n", r.when)
+        }
+        .Root(n) => u.put_line(n, "root = ${r.edit}", "root = $val", r.when)
+        .Raw(n) => u.put_line(n, r.edit, val, r.when)
+        _ => {}
+    }
+}
+
+priv fn Ui.tune(mut u: Ui, name: str, model: str, effort: str) needs { std.sys.Fs } {
+    let line = tuned_line(name, model, effort)
+    if line.is_empty() { u.cut_setting("agent.$name") } else { u.put_setting("agent.$name", line) }
+}
+
+/// Changes line `n`, if it still says what it did when it was shown.
+priv fn Ui.put_line(mut u: Ui, n: u64, was: str, now: str, when: str) needs { std.sys.Fs } {
+    let d = u.desk()
+    let at: u64 = 0
+    let same = false
+    for raw in d.text.lines() {
+        at += 1
+        if at != n { continue }
+        same = raw.trim() == was.trim()
+        // `root   = x` is the same line as `root = x`.
+        if config_line(raw) is .Some((k, v)) && config_line(was) is .Some((a, b)) && k == a && v == b { same = true }
+    }
+    if !same { u.panel.editing = false; u.input = ""; u.read_panel(); u.panel.why = "the file changed meanwhile, so nothing was saved; this is how it is now"; return }
+    match d.rewrite(n, now) { .Ok(text) => u.write_settings(text, when), .Err(why) => u.panel.why = why }
+}
+
+/// Saves one setting, or says why it is refused.
+pub fn Ui.put_setting(mut u: Ui, key: str, val: str) needs { std.sys.Fs } {
+    let when = u.panel.rows[u.panel.row].when.clone()
+    match u.desk().put(key, val) { .Ok(text) => u.write_settings(text, when), .Err(why) => u.panel.why = why }
+}
+
+priv fn Ui.cut_setting(mut u: Ui, key: str) needs { std.sys.Fs } {
+    let when = u.panel.rows[u.panel.row].when.clone()
+    let text = cut_config(u.desk().text, key)
+    u.write_settings(text, when)
+}
+
+/// Takes the chosen row's line out of the file, so what comes after it in line counts again.
+priv fn Ui.unset_row(mut u: Ui) needs { std.sys.Fs } {
+    let r = u.panel.rows[u.panel.row].clone()
+    match r.act {
+        .Raw(n) => u.put_line(n, r.edit, "", r.when)
+        .Root(n) => u.put_line(n, "root = ${r.edit}", "", r.when)
+        .Model(name) => { let (_, effort) = u.desk().tuning(name) ?? ("", ""); u.tune(name, "", effort) }
+        .Effort(name) => { let (model, _) = u.desk().tuning(name) ?? ("", ""); u.tune(name, model, "") }
+        .Write | .Switch => {
+            if u.desk().line(r.key) is .None { u.panel.why = if r.from.starts_with("global") { "this project has no line of its own to take out; the value is global" } else { "no line in the file sets this" } }
+            else { u.cut_setting(r.key) }
+        }
+        _ => u.panel.why = "there is no line to take out here"
+    }
+}
+
+/// Writes the config and makes what can count at once do so.
+priv fn Ui.write_settings(mut u: Ui, text: str, when: str) needs { std.sys.Fs } {
+    if !write_config(u.home, text) { u.panel.why = "could not write ${config_path(u.home)}"; return }
+    u.panel.editing = false
+    u.input = ""
+    let was = u.settings.theme.clone()
+    u.settings = parse_settings(text)
+    if u.settings.theme != was && theme_index(u.themes, u.settings.theme) is .Some(_) {
+        let name = u.settings.theme.clone()
+        u.set_theme(name)
+        u.send(MSG_THEME, 0, name)
+    }
+    u.read_panel()
+    u.panel.said = if when.is_empty() { "saved" } else { "saved; counts $when" }
+}
+
+/// The bottom line while it is open.
+pub fn Ui.settings_hint(u: Ui) -> str {
+    let small = u.small()
+    if u.panel.editing { return if small { "enter saves, ⌫ on nothing leaves" } else if u.panel.rows[u.panel.row].picks.len() > 0 { "enter saves, ↑↓ choose, tab completes, esc leaves it as it was" } else { "enter saves, ctrl+u clears, esc leaves it as it was" } }
+    if small { return if u.panel.within { ": next  enter change${if u.cols > 50 { "  x unset" } else { "" }}  ⌫ back" } else { ": next  enter opens  ⌫ closes" } }
+    if u.panel.within { "↑↓ choose  enter changes  x takes the line out  ← back  esc closes" } else { "↑↓ sections  → into one  esc closes" }
+}
+
+pub fn Ui.draw_settings(u: Ui, mut g: terminal.Grid) {
+    let t = u.theme
+    let p = u.panel
+    let r = draw_box(mut g, u.cols, u.rows - 1, 104, 40, if p.project.is_empty() { "settings" } else { "settings: ${base_name(p.project)}" }, t)
+    if r.h < 4 || r.w < 16 { return }
+    let base = ink(t.fg, t.bg_alt)
+    let beside = r.w >= BESIDE
+    if beside || !p.within {
+        for i in 0..std.num.min(SECTIONS.len(), r.h) {
+            let here = i == p.section
+            let bad = SECTIONS[i] == "problems" && p.bad > 0
+            let bg = if here { t.surface } else { t.bg_alt }
+            let w = if beside { SECTION_W } else { r.w }
+            fill(mut g, Rect { x: r.x, y: r.y + i, w, h: 1 }, ink(t.fg, bg))
+            let fg = if bad { t.red } else if here && !p.within { t.accent } else { t.fg }
+            let st = ink(fg, bg)
+            let _ = put(mut g, r.x + 1, r.y + i, w - 1, if bad { "${SECTIONS[i]} ${p.bad}" } else { SECTIONS[i] }, if here { bold(st) } else { st })
+        }
+        if !beside { return }
+        for y in 0..r.h { let _ = put(mut g, r.x + SECTION_W, r.y + y, 1, "│", ink(t.line, t.bg_alt)) }
+    }
+    let in_x = if beside { SECTION_W + 2 } else { 0 }
+    let b = Rect { x: r.x + in_x, y: r.y, w: r.w - in_x, h: r.h }
+    if p.rows.len() == 0 { return }
+    let foot = u.settings_foot(b.w)
+    let most = if b.h > 8 { b.h / 2 } else { b.h / 3 }
+    let under = std.num.min(foot.len(), most)
+    let room = b.h - under - 1
+    let top = if p.row >= room { p.row + 1 - room } else { 0 }
+    let sources = b.w >= 40
+    let label_w = std.num.clamp(b.w * 2 / 5, 12, 20)
+    let wide = b.w - label_w - 1
+    for i in top..std.num.min(p.rows.len(), top + room) {
+        let y = b.y + i - top
+        let s = p.rows[i].clone()
+        let here = p.within && i == p.row
+        let bg = if here { t.surface } else { t.bg_alt }
+        fill(mut g, Rect { x: b.x, y, w: b.w, h: 1 }, ink(t.fg, bg))
+        let _ = put(mut g, b.x + 1, y, label_w - 1, cut(s.label, label_w - 1, false), if here { bold(ink(t.accent, bg)) } else { ink(t.fg, bg) })
+        if here && p.editing {
+            // While typing the whole rest of the line is for the text, and its end is what shows.
+            let _ = put(mut g, b.x + label_w + 1, y, b.w - label_w - 1, "${cut(u.input, b.w - label_w - 2, true)}▏", ink(t.accent, bg))
+            continue
+        }
+        let value_w = if sources && !s.from.is_empty() { wide - 12 } else { wide }
+        let plain = s.from.is_empty() || s.from == "built in"
+        let _ = put(mut g, b.x + label_w + 1, y, value_w, cut(s.value, value_w, false), ink(if s.bad { t.red } else if plain { t.muted } else { t.fg }, bg))
+        if sources { let _ = put(mut g, b.x + b.w - 11, y, 11, s.from, ink(if s.bad { t.red } else { t.muted }, bg)) }
+    }
+    let y = b.y + b.h - under
+    for x in 0..b.w { let _ = put(mut g, b.x + x, y - 1, 1, "─", ink(t.line, t.bg_alt)) }
+    for i in 0..under {
+        let (fg, text) = foot[i].clone()
+        let _ = put(mut g, b.x, y + i, b.w, text, ink(fg, t.bg_alt))
+    }
+}
+
+/// What is said about the chosen row, wrapped: what went wrong or was saved first.
+priv fn Ui.settings_foot(u: Ui, w: u64) -> Vec<(u32, str)> {
+    let t = u.theme
+    let s = u.panel.rows[u.panel.row].clone()
+    let out: Vec<(u32, str)> = []
+    let all: Vec<(u32, str)> = [(t.red, u.panel.why.clone()), (t.green, u.panel.said.clone())]
+    if u.panel.editing && !u.panel.why.is_empty() {
+        if s.picks.len() > 0 { all.push((t.fg, u.offers(s.picks))) }
+    } else if u.panel.within {
+        if u.panel.editing && s.picks.len() > 0 { all.push((t.fg, u.offers(s.picks))) }
+        if !s.trace.is_empty() { all.push((if s.bad { t.red } else { t.fg }, if s.act is .Raw(_) || s.from.is_empty() { s.trace.clone() } else { "From: ${s.trace}" })) }
+        all.push((t.yellow, s.note.clone()))
+        all.push((t.muted, s.about.clone()))
+        if !s.when.is_empty() && u.panel.said.is_empty() { all.push((t.muted, "A change counts ${s.when}.")) }
+    } else { all.push((t.muted, "→ or enter goes into ${SECTIONS[u.panel.section]}.")) }
+    for (fg, text) in all { if !text.is_empty() { for l in wrap(text, w, false) { out.push((fg, l.clone())) } } }
+    out
+}
+
+/// The choices that start with what is typed, or all.
+priv fn Ui.offers(u: Ui, picks: Vec<str>) -> str {
+    let some: Vec<str> = []
+    for p in picks { if p.starts_with(u.input) && p != u.input && some.len() < 6 { some.push(p.clone()) } }
+    if some.len() == 0 { for p in picks { if some.len() < 6 { some.push(p.clone()) } } }
+    "Such as ${std.text.join(some, ", ")}${if picks.len() > some.len() { ", ..." } else { "" }}"
+}

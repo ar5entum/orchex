@@ -1097,7 +1097,7 @@ priv fn scan_soon() needs { std.sys.Process } { run_apart(["scan"]) }
 
 /// Runs `orchex` with `args` apart from this process. The shell in between is gone at once, so the
 /// work belongs to the system and leaves nothing here to clean up.
-priv fn run_apart(args: Vec<str>) needs { std.sys.Process } {
+pub fn run_apart(args: Vec<str>) needs { std.sys.Process } {
     let _ = try {
         let cmd = std.sys.command("/bin/sh")
         std.sys.arg(mut cmd, "-c")

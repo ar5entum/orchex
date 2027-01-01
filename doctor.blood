@@ -39,6 +39,21 @@ pub fn note_version(home: str, sid: u32, name: str, program: str, stamp: str)
     let _ = call_daemon(home, sid, Call { op: "version", text: version })
 }
 
+/// Finds the version of every installed harness whose program is another one than when it was last
+/// asked. The settings screen has this done apart, as it can take seconds.
+pub fn learn_versions(home: str, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let file = versions_path(home)
+    for h in read_harnesses(read_or_empty(harnesses_path(home))).list {
+        if h.version.is_empty() || !h.missing(h.command, path).is_empty() { continue }
+        let stamp = stamp_of(which(program_of(h.command), path) ?? "")
+        if stamp.is_empty() || config_value(read_or_empty(file), "${h.name}.program") == stamp { continue }
+        let ran = run_alone("${h.command} ${h.version}", home, 15)
+        if !ran.ok { continue }
+        let version = version_in(if ran.out.trim().is_empty() { ran.err } else { ran.out })
+        let _ = save_text(file, set_config(read_or_empty(file), [(h.name.clone(), version), ("${h.name}.program", stamp)]))
+    }
+}
+
 /// Runs a harness by itself: nothing on its input, nothing of Orchex's in its environment.
 priv fn run_alone(line: str, dir: str, seconds: u64) -> Ran needs { std.sys.Env, std.sys.Process } {
     let env: Vec<str> = []

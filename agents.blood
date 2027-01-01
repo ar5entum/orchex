@@ -158,7 +158,7 @@ priv fn Agents.has(a: Agents, name: str) -> bool {
     false
 }
 
-priv fn Agents.knows(a: Agents, name: str) -> bool {
+pub fn Agents.knows(a: Agents, name: str) -> bool {
     for h in a.harnesses { if h.name == name { return true } }
     a.has(name)
 }
@@ -178,6 +178,13 @@ pub fn Agents.matching(a: Agents, query: str) -> Vec<u64> {
     out
 }
 
+/// A config line up to its value, as it was written: some line theirs up.
+priv fn left_of(raw: str, eq: u64) -> str {
+    let end = eq + 1
+    while end < raw.len() && (raw.byte(end) == ' ' || raw.byte(end) == '\t') { end += 1 }
+    if end == raw.len() { "${raw[0..eq + 1]} " } else { raw[0..end].clone() }
+}
+
 /// `text` with each `(key, value)` set: in place where the key is already there, at the end where
 /// not. Every other line, comments included, is kept.
 pub fn set_config(text: str, sets: Vec<(str, str)>) -> str {
@@ -188,7 +195,7 @@ pub fn set_config(text: str, sets: Vec<(str, str)>) -> str {
         let eq = raw.find("=") ?? raw.len()
         if eq < raw.len() && !raw.trim().starts_with("#") {
             let key = raw[0..eq].trim().clone()
-            for (k, v) in sets { if k == key { line = "$k = $v"; done.push(k.clone()) } }
+            for (k, v) in sets { if k == key { line = "${left_of(raw, eq)}$v"; done.push(k.clone()) } }
         }
         out.push(line)
         out.push("\n")

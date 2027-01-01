@@ -1,20 +1,20 @@
 /// Painting. Everything here writes cells into a `terminal.Grid`.
 namespace orchex
 
-priv fn ink(fg: u32, bg: u32) -> terminal.Style {
+pub fn ink(fg: u32, bg: u32) -> terminal.Style {
     terminal.style_fg_bg(terminal.hex_color(fg), terminal.hex_color(bg))
 }
 
-priv fn bold(s: terminal.Style) -> terminal.Style {
+pub fn bold(s: terminal.Style) -> terminal.Style {
     terminal.style_full(s.fg, s.bg, terminal.attr_with(s.attr, terminal.ATTR_BOLD))
 }
 
-priv fn fill(mut g: terminal.Grid, r: Rect, s: terminal.Style) {
+pub fn fill(mut g: terminal.Grid, r: Rect, s: terminal.Style) {
     terminal.clear_rect(mut g, terminal.rect(r.x, r.y, r.w, r.h), s)
 }
 
 /// Text cut to `max` columns, control characters removed.
-priv fn put(mut g: terminal.Grid, x: u64, y: u64, max: u64, s: str, st: terminal.Style) -> u64 {
+pub fn put(mut g: terminal.Grid, x: u64, y: u64, max: u64, s: str, st: terminal.Style) -> u64 {
     let clean = std.bytes.Bytes.new()
     terminal.push_sanitized(mut clean, s, false)
     terminal.put_str_clipped(mut g, x, y, max, (move clean).into_str_lossy(), st)
@@ -196,12 +196,12 @@ pub fn draw_commands(mut g: terminal.Grid, cols: u64, bottom: u64, hits: Vec<(st
         for i in 0..hits.len() {
             let y = bottom - hits.len() + i
             fill(mut g, Rect { x: 0, y, w: cols, h: 1 }, base)
-            let _ = put(mut g, 1, y, 8, hits[i].0, if i == 0 { bold(ink(t.accent, t.bg_alt)) } else { base })
-            if cols > 12 { let _ = put(mut g, 9, y, cols - 10, cut(hits[i].1, cols - 10, false), ink(t.muted, t.bg_alt)) }
+            let _ = put(mut g, 1, y, 9, hits[i].0, if i == 0 { bold(ink(t.accent, t.bg_alt)) } else { base })
+            if cols > 12 { let _ = put(mut g, 10, y, cols - 11, cut(hits[i].1, cols - 11, false), ink(t.muted, t.bg_alt)) }
         }
         return
     }
-    let each: u64 = 8
+    let each: u64 = 9
     let across = std.num.max((cols - 1) / each, 1)
     let rows = std.num.min((hits.len() + across - 1) / across, bottom)
     fill(mut g, Rect { x: 0, y: bottom - rows, w: cols, h: rows }, base)

@@ -67,6 +67,7 @@ Linux is untested. Worktrees keep agents out of each other's way, but **nothing 
     orchex swarm      run a build swarm (below)
     orchex worktrees  each session's worktree, branch and whether it merges; orchex merge <name> merges one (below)
     orchex doctor     which agent programs are installed, and whether they still fit (below)
+    orchex config     every setting as it counts now, where it is from, and lines that have no effect (below)
     orchex size       check this terminal, when the screen looks wrong
 
 After an upgrade, run `orchex stop` and then `orchex`. That closes every open session.
@@ -105,6 +106,7 @@ Press `ctrl+b`, then:
 | `a` | add a project to the list |
 | `x` | close the selected session, or the terminal you are in |
 | `r` | resize the terminal on the right or below |
+| `s` | [settings](#settings) |
 | `t` / `T` | pick a theme / switch light and dark |
 | `PgUp` `PgDn` | scroll back |
 | `d` | leave; sessions keep running |
@@ -162,6 +164,7 @@ The bottom line says `:: menu` wherever `::` works.
 | `new` `agent` `close` `focus` `add` `theme` `light` | as the keys above |
 | `swarm` `cancel s1` | see or stop a swarm |
 | `trees` `merge NAME` `resolve NAME` `discard NAME` `prune` | sessions' worktrees; see [Worktrees](#worktrees) |
+| `settings` `settings splash` | what is set and where it is from; see [Settings](#settings) |
 | `setup npm ci` | what each new worktree of this project runs first; `setup` alone shows it |
 | `isolate off` | new sessions in this project share its folder; `isolate on` undoes it |
 | `help` `leave` | |
@@ -213,7 +216,20 @@ there for `a swipe came as`. Nothing else you type is kept.
 
 ## Settings
 
-`~/.orchex/config` holds one `key = value` per line. `ORCHEX_HOME` moves that folder.
+Press `ctrl+b s` to see and change what is set; over ssh or in a narrow window, type `::settings`. Arrows and `enter` are enough, and `x`
+takes a setting's line out of the file. Each value says where it is from:
+
+| Label | The value is from |
+| --- | --- |
+| `built in` | Orchex itself; nothing sets it |
+| `global:4` | line 4 of the config, for every project |
+| `project:7` | line 7 of the config, for this project alone; it comes before a global one |
+| `env` | the environment, which comes before the file |
+
+What can't work is refused with the reason, and only the line you change is written. `orchex config` prints the same in a shell, and
+exits with 1 when a line has no effect, such as a misspelled key.
+
+The file is `~/.orchex/config`, one `key = value` per line; `ORCHEX_HOME` moves that folder. A comment needs a line of its own, starting with `#`.
 
 An agent is a name for a command, so it sets both the harness and the model. Every harness is one, and so are
 `claude-opus`, `claude-sonnet` and `claude-haiku`. Add or change them with:
@@ -227,11 +243,16 @@ An agent is a name for a command, so it sets both the harness and the model. Eve
 projects have the same name, use the whole folder instead. Wherever an agent is named, `harness:model` or
 `harness:model:effort` works too, and the main chat can name a model and an effort for one session. Changes apply to the next session you start.
 
+`agent.claude = claude:opus:high` gives a harness itself a model and an effort, which everything that runs it then uses; in the
+settings they are the two lines under its name.
+
 For one session, choose with `ctrl+b C`, where you can also type `codex:gpt-5.5:high`, or ask the main chat for it. For a
 project, type `default codex` at `ctrl+b :`, or tell the main chat. `default default` goes back to the usual one.
 
     conductor = big-pi      the agent the conductor runs, which has to be a Pi one
     root = ~/code           your code folder; repeat the line for more than one
+    worktrees = off         sessions share the project's folder; see Worktrees below
+    swarm_budget = 5        the most dollars one swarm may ask for; not a limit on ordinary sessions
     splash = off            no splash; ORCHEX_SPLASH=off does the same for one run
     splash_seconds = 1.5    how long the splash stays; 0 is the same as off
     splash_quick_seconds = 0.6    how long when the last one was under a minute ago; 0 for none then
@@ -395,6 +416,10 @@ Write the tasks in a file, go to a git project in a terminal, and run `orchex sw
 - Agents may edit files and look at git; any other command is refused unless the agent's own command line in the config
   allows it, for example `agent.builder = claude --model haiku --allowedTools 'Bash(npm test:*)'`.
 
+`swarm_budget = 5` in the [settings](#settings) is the most dollars one swarm may ask for; `orchex swarm run` refuses a file whose `budget`
+is higher. **It limits swarms only, each by itself.** It is no cap on all of them together, and ordinary sessions have no spending limit in
+Orchex: what they use is up to their own programs and accounts.
+
 An attempt that is stopped half-way, because its time was up, the swarm was cancelled or something crashed, is not lost: what
 it had is committed first, marked as interrupted, and the report has the commit. Only files git ignores are not in it. If it
 can't be committed the folder stays where it is and the report says where.
@@ -413,6 +438,7 @@ without any real agent:
 - `python3 tools/swarm_check.py ./orchex`: swarms
 - `python3 tools/tree_check.py ./orchex`: worktrees and merging, with real git
 - `python3 tools/harness_check.py ./orchex`: harnesses, doctor and the splash
+- `python3 tools/settings_check.py ./orchex`: settings and `orchex config`; needs tmux
 - `python3 tools/phone_check.py ./orchex`: phone sizes; needs tmux
 
 To record the demo again after a change to the interface, install [vhs](https://github.com/charmbracelet/vhs) (`brew install vhs`) and tmux, then run

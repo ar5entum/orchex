@@ -72,7 +72,7 @@ pub fn pasted_command(text: str) -> Option<str> {
 
 /// Every typed command. The start of a word is enough, and the first match wins, so the order is
 /// how often each is wanted.
-pub const COMMANDS: [(str, str); 49] = [
+pub const COMMANDS: [(str, str); 50] = [
     ("list", "projects and sessions"),
     ("chat", "the main chat"),
     ("back", "from the terminal or list to the session"),
@@ -116,6 +116,7 @@ pub const COMMANDS: [(str, str); 49] = [
     ("prune", "remove worktrees merged and closed"),
     ("isolate", "isolate off: sessions here share the folder"),
     ("setup", "setup CMD: what each new worktree runs first"),
+    ("settings", "what is set and where from; settings splash"),
     ("size", "this window's size, and the layout it gets"),
     ("theme", "pick a theme"),
     ("light", "switch between light and dark"),

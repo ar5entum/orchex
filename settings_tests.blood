@@ -1,0 +1,262 @@
+namespace orchex
+
+priv const CONFIG: str = "# mine, lined up by hand
+agent   = codex
+
+# the shop
+project.shop.agent = pi
+project.shop.test   =   make test
+  splash_seconds = 2
+# end
+"
+
+priv fn harnesses() -> Vec<Harness> { read_harnesses("").list }
+
+priv fn put_file(path: str, text: str) needs { std.sys.Fs } { assert save_text(path, text) }
+
+/// `/bin` has every harness and `npm` and `make`; `/u/code` has two projects.
+priv fn furnish(config: str) needs { std.sys.Fs } {
+    for d in ["/bin", "/h", "/u/code/shop", "/u/code/api.v2", "/u/work"] { let _ = try { std.sys.Fs.make_dir_all(d)?; true } catch { std.sys.IoError { .. } => false } }
+    for p in ["claude", "pi", "codex", "npm", "make"] { put_file("/bin/$p", "x") }
+    put_file("/u/code/shop/check.sh", "x")
+    put_file("/h/projects", "/u/code/shop\n/u/code/api.v2\n")
+    if !config.is_empty() { put_file("/h/config", config) }
+}
+
+priv fn desk(env_splash: str) -> Desk needs { std.sys.Fs } {
+    load_desk("/h", ["/u/code/shop", "/u/code/api.v2"], "/bin", "/u", env_splash, ["blood", "blood_light", "nord"])
+}
+
+priv fn refused(d: Desk, key: str, val: str) -> str needs { std.sys.Fs } { match d.put(key, val) { .Ok(_) => "", .Err(why) => why } }
+
+test "an edit changes its own line and nothing else in the file" {
+    provide { std.sys.MemFs } {
+        furnish(CONFIG)
+        let d = desk("")
+        assert d.put("agent", "claude") == .Ok(std.text.replace(CONFIG, "agent   = codex", "agent   = claude"))
+        assert d.put("project.shop.test", "npm test") == .Ok(std.text.replace(CONFIG, "make test", "npm test"))
+        assert d.put("splash_seconds", "3") == .Ok(std.text.replace(CONFIG, "= 2", "= 3"))
+        assert d.put("worktrees", "off") == .Ok("${CONFIG}worktrees = off\n")
+        // Saving what is there already is no change at all, and taking a line out leaves the others.
+        assert d.put("agent", "codex") == .Ok(CONFIG)
+        assert cut_config(CONFIG, "agent") == std.text.replace(CONFIG, "agent   = codex\n", "")
+        let .Ok(text) = d.put("agent", "pi") else { assert false; return }
+        assert write_config("/h", text) && read_or_empty("/h/config") == std.text.replace(CONFIG, "agent   = codex", "agent   = pi")
+        assert desk("").general()[0].value == "pi"
+    }
+}
+
+test "a setting that does not exist is refused, not dropped" {
+    provide { std.sys.MemFs } {
+        furnish(CONFIG)
+        let d = desk("")
+        for (key, near) in [("splash_second", "splash_seconds"), ("agnet", "agent"), ("project.shop.tests", "project.shop.test"), ("project.shop.setup_minute", "project.shop.setup_minutes")] {
+            let why = refused(d, key, "1")
+            assert why.contains("no setting") && why.ends_with("did you mean $near?")
+        }
+        for key in ["colour", "project.shop", "project..agent", "agent.", "agent.two words"] { assert !refused(d, key, "pi").is_empty() }
+        for s in SETTINGS { assert key_problem(s).is_empty() }
+        for f in PROJECT_FIELDS { assert key_problem("project.api.v2.$f").is_empty() && key_problem("project./u/code/api.v2.$f").is_empty() }
+    }
+}
+
+test "values are checked before they are saved" {
+    provide { std.sys.MemFs } {
+        furnish("")
+        let d = desk("")
+        for (key, val) in [("splash_seconds", "0"), ("splash_seconds", "10"), ("splash_quick_seconds", ".5"), ("splash", "off"), ("worktrees", "on"), ("swarm_budget", "2.50"), ("theme", "nord"),
+            ("agent", "codex"), ("agent", "codex:gpt-5.5:high"), ("agent", "claude::high"), ("conductor", "pi:some/model"), ("agent.quick", "codex:gpt-5.5:low"), ("agent.claude", "claude:opus:high"), ("agent.mine", "claude --model opus"),
+            ("project.shop.agent", "default"), ("project.shop.setup", "npm ci"), ("project.shop.setup", "none"), ("project.shop.setup", "cp .env x && npm ci"), ("project.shop.test", "./check.sh --all"),
+            ("project.shop.setup", "cd web && npm ci"), ("project.shop.test", "CI=1 make test"), ("project.shop.setup_minutes", "1440"), ("root", "~/work")] {
+            let why = refused(d, key, val)
+            if val.starts_with("cp ") { assert why.contains("no program cp") } else { assert why == "" }
+        }
+        for (key, val, says) in [("splash_seconds", "11", "0 to 10"), ("splash_seconds", "-1", "number of seconds"), ("splash_seconds", "soon", "number of seconds"), ("splash_quick_seconds", "1.2.3", "number"),
+            ("splash", "maybe", "on or off"), ("worktrees", "false", "on or off"), ("swarm_budget", "0", "dollars"), ("swarm_budget", "lots", "dollars"), ("theme", "norf", "did you mean nord"),
+            ("agent", "claud", "did you mean claude"), ("agent", "nope:x:y", "no agent"), ("agent", "claude:a'b", "can't be a model"), ("agent", "gemini", "not installed"), ("conductor", "claude", "has to run Pi"),
+            ("agent.quick", "nope:big", "no "), ("agent.quick", "opencode::high", "only together with a model"),
+            ("project.shop.setup", "pnpm install", "no program pnpm"), ("project.shop.test", "./nope.sh", "no program ./nope.sh"), ("project.shop.setup", "npm ci && yarn", "no program yarn"),
+            ("project.shop.setup_minutes", "0", "1 to 1440"), ("project.shop.setup_minutes", "1441", "1 to 1440"), ("project.shop.setup_minutes", "2.5", "whole number"), ("root", "/nowhere", "no folder"), ("agent", "", "no value"), ("agent", "a\nb", "one line")] {
+            assert refused(d, key, val).contains(says)
+        }
+    }
+}
+
+test "a project's own line comes before the global one, its folder's before its name's, and the environment before the file" {
+    provide { std.sys.MemFs } {
+        furnish("agent = codex\nworktrees = off\nproject.shop.agent = pi\nproject.api.v2.worktrees = on\nproject.api.v2.agent = pi\nproject./u/code/api.v2.agent = claude\nsplash = on\n")
+        let d = desk("")
+        assert d.general()[0].from == "global:1" && d.general()[0].value == "codex"
+        let shop = d.project_rows("/u/code/shop")
+        assert shop[0].value == "pi" && shop[0].from == "project:3" && shop[0].trace.contains("line 3 of /h/config")
+        assert shop[1].value == "off" && shop[1].from == "global:2"
+        assert shop[2].from == "built in" && shop[3].value == "10"
+        let api = d.project_rows("/u/code/api.v2")
+        assert api[0].value == "claude" && api[0].from == "project:6" && api[0].key == "project./u/code/api.v2.agent"
+        assert api[1].value == "on" && api[1].from == "project:4" && api[1].key == "project.api.v2.worktrees"
+        assert d.splash_rows()[0].from == "global:7"
+        let quiet = desk("off").splash_rows()
+        assert quiet[0].value == "off" && quiet[0].from == "env" && quiet[1].value == "1.5"
+        // What a row says is what the rest of Orchex does.
+        assert load_agents("/h", "/u/code/shop", "/bin").default == "pi" && load_agents("/h", "/u/code/api.v2", "/bin").default == "claude"
+        assert !wants_trees(d.text, "/u/code/shop") && wants_trees(d.text, "/u/code/api.v2")
+    }
+}
+
+test "lines without effect are found, with their number" {
+    provide { std.sys.MemFs } {
+        furnish("# fine\nagent = codex\nsplash_second = 2\nnonsense\ntheme =\nworktrees = no\nproject.shpo.agent = pi\nproject.elsewhere.agent = pi\nagent = pi\nsplash = off # quiet\nproject.shop.setup = yarn\n")
+        let (fatal, notes): (Vec<u64>, Vec<u64>) = ([], [])
+        for p in desk("").problems() { if p.fatal { fatal.push(p.n) } else { notes.push(p.n) } }
+        assert fatal == [3, 4, 5, 6, 7, 10]
+        assert notes == [2, 8, 11]
+        furnish(CONFIG)
+        assert desk("").problems().len() == 0
+    }
+}
+
+test "a wrong line can be put right where it is, but not with another mistake" {
+    provide { std.sys.MemFs } {
+        furnish("# a\nsplash_second = 2\n# b\n")
+        let d = desk("")
+        assert d.rewrite(2, "splash_seconds = 2") == .Ok("# a\nsplash_seconds = 2\n# b\n")
+        assert d.rewrite(2, "") == .Ok("# a\n# b\n")
+        assert d.rewrite(2, "splash_secs = 2") is .Err(_) && d.rewrite(2, "splash_seconds = 99") is .Err(_) && d.rewrite(2, "hello") is .Err(_)
+    }
+}
+
+test "a harness's model and effort are one line, which is gone when both are" {
+    assert tuned_line("claude", "opus", "high") == "claude:opus:high" && tuned_line("claude", "opus", "") == "claude:opus"
+    assert tuned_line("claude", "", "high") == "claude::high" && tuned_line("claude", "", "") == ""
+    for model in ["big", "maker/model:free"] { let (h, m, e) = split_spec(tuned_line("pi", model, "")); assert h == "pi" && m == model && e == "" }
+}
+
+test "the most a swarm may cost is a sum, and one that is not allows nothing" {
+    assert swarm_limit("") is .None && swarm_limit("swarm_budget = 2.50\n") == .Some(2_500_000) && swarm_limit("swarm_budget = $5") == .Some(5_000_000) && swarm_limit("swarm_budget = few") == .Some(0)
+}
+
+priv fn settings_ui(cols: u64, rows: u64) -> Ui {
+    let u = plain_ui(cols, rows)
+    u.home = "/h"
+    u.path = "/bin"
+    u.user = "/u"
+    u.themes = all_themes()
+    u.state.projects = [ProjectInfo { id: 1, name: "shop", dir: "/u/code/shop" }, ProjectInfo { id: 2, name: "api.v2", dir: "/u/code/api.v2" }]
+    u
+}
+
+priv fn screen_of(u: Ui) -> str {
+    let g = terminal.new_grid(u.cols, u.rows)
+    u.draw(mut g)
+    let out = ""
+    for y in 0..u.rows { for x in 0..u.cols { out.push(terminal.cell_text(g, x, y)) }; out.push("\n") }
+    out
+}
+
+test "ctrl+b s opens the settings, arrows move in them, and enter and typing change the file" {
+    provide { std.sys.MemFs } {
+        furnish(CONFIG)
+        let u = settings_ui(100, 30)
+        press(mut u, 'b', terminal.MOD_CTRL)
+        press(mut u, 's', 0)
+        assert u.mode is .Settings && screen_of(u).contains("general") && screen_of(u).contains("global:2")
+        press(mut u, terminal.KEY_RIGHT, 0)
+        assert screen_of(u).contains("global, line 2 of /h/config: agent = codex")
+        press(mut u, terminal.KEY_ENTER, 0)
+        press(mut u, 'u', terminal.MOD_CTRL)
+        type_text(mut u, "claud")
+        press(mut u, terminal.KEY_ENTER, 0)
+        assert u.panel.editing && screen_of(u).contains("did you mean claude?") && read_or_empty("/h/config") == CONFIG
+        press(mut u, 'e', 0)
+        press(mut u, terminal.KEY_ENTER, 0)
+        assert !u.panel.editing && screen_of(u).contains("saved; counts from the next session you start")
+        assert read_or_empty("/h/config") == std.text.replace(CONFIG, "= codex", "= claude")
+        // Worktrees is a switch, and x takes its line out again.
+        for _ in 0..2 { press(mut u, terminal.KEY_DOWN, 0) }
+        press(mut u, terminal.KEY_ENTER, 0)
+        assert read_or_empty("/h/config").ends_with("# end\nworktrees = off\n")
+        press(mut u, 'x', 0)
+        assert read_or_empty("/h/config") == std.text.replace(CONFIG, "= codex", "= claude")
+        press(mut u, terminal.KEY_LEFT, 0)
+        for _ in 0..2 { press(mut u, terminal.KEY_DOWN, 0) }
+        for _ in 0..2 { press(mut u, terminal.KEY_RIGHT, 0) }
+        assert u.panel.project == "/u/code/shop" && screen_of(u).contains("project:5")
+        press(mut u, terminal.KEY_ESCAPE, 0)
+        assert u.mode is .Normal
+    }
+}
+
+test "a theme saved in the settings is on screen at once" {
+    provide { std.sys.MemFs } {
+        furnish("")
+        let u = settings_ui(100, 30)
+        u.open_settings("general")
+        for _ in 0..3 { press(mut u, terminal.KEY_DOWN, 0) }
+        press(mut u, terminal.KEY_ENTER, 0)
+        type_text(mut u, "nord")
+        press(mut u, terminal.KEY_ENTER, 0)
+        assert u.theme.name == "nord" && u.settings.theme == "nord" && read_or_empty("/h/config") == "theme = nord\n"
+    }
+}
+
+test "a line that changed behind the screen is not overwritten" {
+    provide { std.sys.MemFs } {
+        furnish("splash_second = 2\n")
+        let u = settings_ui(100, 30)
+        u.open_settings("problems")
+        press(mut u, terminal.KEY_ENTER, 0)
+        put_file("/h/config", "theme = nord\n")
+        type_text(mut u, "0")
+        press(mut u, terminal.KEY_ENTER, 0)
+        assert read_or_empty("/h/config") == "theme = nord\n" && u.panel.why.contains("changed meanwhile")
+    }
+}
+
+test "a phone can do it all with ordinary characters, and every size draws whole rows" {
+    provide { std.sys.MemFs } {
+        furnish("${CONFIG}splash_second = 2\n")
+        let u = settings_ui(40, 20)
+        u.remote = true
+        u.focus = .Side
+        type_text(mut u, ":settings splash")
+        press(mut u, terminal.KEY_ENTER, 0)
+        assert u.mode is .Settings && u.panel.within && screen_of(u).contains("quick seconds")
+        for _ in 0..2 { type_text(mut u, ":") }
+        press(mut u, terminal.KEY_ENTER, 0)
+        type_text(mut u, "0.9")
+        press(mut u, terminal.KEY_ENTER, 0)
+        assert read_or_empty("/h/config").ends_with("splash_quick_seconds = 0.9\n")
+        press(mut u, terminal.KEY_BACKSPACE, 0)
+        assert !u.panel.within && screen_of(u).contains("problems 1")
+        press(mut u, terminal.KEY_BACKSPACE, 0)
+        assert u.mode is .Normal
+        for (cols, rows) in [(100u64, 30u64), (60, 24), (77, 44), (40, 20), (200, 60), (30, 10), (14, 5)] {
+            let v = settings_ui(cols, rows)
+            for s in SECTIONS {
+                v.open_settings(s)
+                for i in 0..v.panel.rows.len() {
+                    v.panel.row = i
+                    for l in screen_of(v).lines() { assert std.text.str_width(l) == cols }
+                }
+            }
+        }
+    }
+}
+
+test "the cursor of the chat does not show through a box over it" {
+    provide { std.sys.MemFs } {
+        furnish("")
+        let u = settings_ui(100, 30)
+        u.focus = .Main
+        u.open = 9
+        let i = u.new_view(9, 28, 60)
+        u.views[i].term.feed_str("hello")
+        let g = terminal.new_grid(100, 30)
+        u.draw(mut g)
+        assert g.cursor_visible
+        for m in [Mode.Picker, Mode.Help, Mode.Agents] { u.mode = m; u.draw(mut g); assert !g.cursor_visible }
+        u.open_settings("")
+        u.draw(mut g)
+        assert !g.cursor_visible
+    }
+}

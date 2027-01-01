@@ -16,7 +16,7 @@ pub enum Ask { Nothing, Read, Copy(str), Swarm(str) }
 
 /// What the keyboard is doing now.
 @derive(Copy, Eq, Show)
-pub enum Mode { Normal, Prefix, Picker, Agents, Projects, Scope, Help, Compose, ConfirmClose, Resize, Command, Read, ConfirmCancel }
+pub enum Mode { Normal, Prefix, Picker, Agents, Projects, Scope, Help, Compose, ConfirmClose, Resize, Command, Read, ConfirmCancel, Settings }
 
 pub struct Ui {
     sock: i32,
@@ -77,6 +77,10 @@ pub struct Ui {
     path: str = "",
     /// Whether the person is here over ssh.
     remote: bool = false,
+    /// The person's home folder, and `ORCHEX_SPLASH`.
+    user: str = "",
+    env_splash: str = "",
+    panel: Panel = Panel {},
     /// The last typed command that is worth repeating.
     again: str = "",
     ask: Ask = Ask.Nothing,
@@ -100,8 +104,8 @@ pub const HELP: [(str, str); 21] = [
     ("a", "add a project to the list"),
     ("x", "close the selected session"),
     ("r", "resize the terminal, or drag its edge"),
-    ("t", "pick a theme"),
-    ("T", "switch between the light and dark theme"),
+    ("s", "settings: what is set, and where it is from"),
+    ("t  T", "pick a theme; switch between light and dark"),
     ("PgUp  PgDn", "scroll back"),
     ("d", "leave; every session keeps running"),
     ("ctrl+b", "send ctrl+b itself"),
@@ -322,7 +326,7 @@ priv fn Ui.spawn_req(mut u: Ui, kind: str, project: u32, agent: str) {
     u.send(MSG_SPAWN, 0, js)
 }
 
-priv fn Ui.set_theme(mut u: Ui, name: str) {
+pub fn Ui.set_theme(mut u: Ui, name: str) {
     if theme_index(u.themes, name) is .Some(i) {
         u.theme = u.themes[i].clone()
         for v in mut u.views {
@@ -396,6 +400,8 @@ pub fn Ui.command(mut u: Ui, code: u32) -> bool needs { std.sys.Fs } {
         u.known = read_catalog(u.home, u.state.projects)
         u.pick = 0
         u.start_mode(.Projects)
+    } else if code == 's' {
+        u.open_settings("")
     } else if code == 'x' {
         if u.to_close() is .Some(_) { u.start_mode(.ConfirmClose) } else { u.notice = "choose a session first" }
     } else {
@@ -629,6 +635,7 @@ pub fn Ui.key(mut u: Ui, code: u32, mods: u8, kind: u8, key: u32) needs { std.sy
         .Resize => u.resize_key(code)
         .Command => if code == terminal.KEY_ESCAPE { u.colon = 0; u.mode = .Normal } else { u.command_key(code, mods) }
         .Read => u.page_key(code, mods)
+        .Settings => u.settings_key(code, mods)
         .ConfirmCancel => {
             if code == 'y' { u.send(MSG_CALL, 0, std.json.encode(Call { op: "swarm_cancel", text: u.swarm.clone() })) }
             u.mode = .Normal
@@ -656,6 +663,7 @@ pub fn Ui.key(mut u: Ui, code: u32, mods: u8, kind: u8, key: u32) needs { std.sy
 }
 
 pub fn Ui.paste(mut u: Ui, text: str) {
+    if u.mode is .Settings && u.panel.editing { for part in text.lines() { u.input.push(part) }; u.input = u.input.trim().clone(); return }
     match u.mode {
         .Compose | .Projects | .Scope | .Picker | .Agents | .Command => {
             for part in text.lines() { u.input.push(part); if u.mode is .Compose { u.input.push(" ") } }
@@ -992,6 +1000,9 @@ pub fn Ui.draw(u: Ui, mut g: terminal.Grid) {
     u.draw_status_line(mut g)
     // On a small window lists leave the bottom line, which says how to use them.
     let rows = if u.small() { u.rows - 1 } else { u.rows }
+    // The cursor of the program underneath would show through a box.
+    if u.mode is .Settings | .Picker | .Agents | .Projects | .Scope | .Help { terminal.hide_cursor(mut g) }
+    if u.mode is .Settings { u.draw_settings(mut g) }
     if u.mode is .Picker { draw_picker(mut g, u.cols, rows, u.themes, match_themes(u.themes, u.input), u.pick, u.input, t) }
     if u.mode is .Agents {
         let found: Vec<(str, str)> = []
@@ -1039,8 +1050,8 @@ priv fn Ui.draw_status_line(u: Ui, mut g: terminal.Grid) {
     let both = !(u.focus is .Float) && u.layout().edge().w > 0
     let pages = std.num.max((u.page.lines.len() + u.rows - 2) / (u.rows - 1), 1)
     let (tag, hot, text): (str, bool, str) = match u.mode {
-        .Prefix => ("ctrl+b", true, if small { "a key, or : for a command" } else if both { "←→ panes  ↑↓ sessions  r resize  c new  C agent  m message  p focus  a add  x close  t theme  d leave  ? help" }
-            else { "←→ panes  ↑↓ sessions  c new  C agent  m message  p focus  a add  x close  t theme  d leave  ? help" }),
+        .Prefix => ("ctrl+b", true, if small { "a key, or : for a command" } else if both { "←→ panes  ↑↓ sessions  r resize  c new  C agent  m message  p focus  a add  x close  s settings  t theme  d leave  ? help" }
+            else { "←→ panes  ↑↓ sessions  c new  C agent  m message  p focus  a add  x close  s settings  t theme  d leave  ? help" }),
         .Resize => ("resize", true, if small && u.split is .Beside { "h left, l right, = usual, enter keeps, q undoes" } else if small { "k up, j down, = usual, enter keeps, q undoes" } else if u.split is .Beside { "←→ move the edge, = usual size, enter keeps, esc goes back" } else { "↑↓ move the edge, = usual size, enter keeps, esc goes back" }),
         .Compose => (if small { "to $short" } else { "to $who" }, true, "${u.input}▏"),
         .Command => (":", true, if u.input.is_empty() && !u.again.is_empty() { "▏ enter repeats ${u.again}" } else { "${u.input}▏" }),
@@ -1051,6 +1062,7 @@ priv fn Ui.draw_status_line(u: Ui, mut g: terminal.Grid) {
         .ConfirmCancel => ("cancel", true, "Stop swarm ${u.swarm}? y stops it; finished tasks keep their commits"),
         .Picker => ("theme", true, if small { "enter keeps, : next, ⌫ back" } else { "type to filter, ↑↓ preview, enter keeps, esc goes back" }),
         .Agents => ("agent", true, if small { "enter starts, : next, = default" } else { "enter starts it, tab makes it the default, esc goes back" }),
+        .Settings => (if small { "set" } else { "settings" }, true, u.settings_hint()),
         .Help => ("help", true, "any key closes this"),
         .Normal => (scope, false, if !u.notice.is_empty() { u.notice.clone() } else {
             let name = if small { u.here() } else { who }
@@ -1229,7 +1241,7 @@ pub fn run_ui(home: str, sock: i32, add: str)
         sizes: sizes.clone(), sizes_kept: sizes, sizes_was: [], dragging: false, mode: .Normal,
         sel: 0, open: 0, told_open: 0, shell_asked: [], shell_failed: [], input: "", pick: 0, before: "", notice: "",
         agents: parse_agents("", [], ""), known: [], want: "", greeted: false, outdated: false, themes: move themes, theme: move theme, settings, quit: false, lost: false,
-        cols: 80, rows: 24, now: std.perf.now_ns(), touched: std.perf.now_ns(), remote: over_ssh(), path: std.sys.Env.var("PATH") ?? "",
+        cols: 80, rows: 24, now: std.perf.now_ns(), touched: std.perf.now_ns(), remote: over_ssh(), path: std.sys.Env.var("PATH") ?? "", user: std.sys.Env.var("HOME") ?? "", env_splash: std.sys.Env.var("ORCHEX_SPLASH") ?? "",
     }
     u.send(MSG_ATTACH, 0, b"")
     if !add.is_empty() { u.send(MSG_ADD_PROJECT, 0, add) }
@@ -1264,6 +1276,10 @@ pub fn run_ui(home: str, sock: i32, add: str)
     while !u.quit && !u.lost && !u.outdated {
         u.now = std.perf.now_ns()
         if u.now >= next_look { u.follow_system(); next_look = u.now + APPEARANCE_NS }
+        if u.mode is .Settings {
+            if u.panel.learn { u.panel.learn = false; run_apart(["versions"]) }
+            if !u.panel.editing && u.now >= u.panel.read_at + PANEL_NS { u.read_panel() }
+        }
         u.cols = scr.cols.to_u64()
         u.rows = scr.rows.to_u64()
         if hold && (u.open != 0 || (splash_from != 0 && u.now >= splash_from + HOLD_NS)) {
@@ -1319,7 +1335,7 @@ pub fn run_ui(home: str, sock: i32, add: str)
             if !h.show(mut scr, n) { break }
             if n > 0 { shown = u.now; pressed = false }
         }
-        let ready = wake.wait_host(mut h, sock, u.nap(scr.esc_due, next_look, if splash { std.num.min(splash_end, splash_next) } else if held.len() > 0 { splash_from + HOLD_NS } else { draw_at }))
+        let ready = wake.wait_host(mut h, sock, u.nap(scr.esc_due, if u.mode is .Settings && !u.panel.editing { std.num.min(next_look, u.panel.read_at + PANEL_NS) } else { next_look }, if splash { std.num.min(splash_end, splash_next) } else if held.len() > 0 { splash_from + HOLD_NS } else { draw_at }))
         if ready < 0 { break }
         u.now = std.perf.now_ns()
         if (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0 {

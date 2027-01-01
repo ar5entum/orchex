@@ -7,7 +7,7 @@ test "the start of a word finds its command, and every key's action has a comman
     }
     assert match_commands("").len() == COMMANDS.len() && match_commands("zzz").len() == 0
     // The grid of words has seven columns for each.
-    for c in COMMANDS { assert c.0.len() <= 7 }
+    for c in COMMANDS { assert c.0.len() <= 8 }
 }
 
 test "keys are named one by one, with a number to repeat the last" {
@@ -79,7 +79,7 @@ test "clipboard text is whole up to what terminals take, then its end" {
 
 priv fn phone_ui(cols: u64, rows: u64) -> Ui { working_ui(cols, rows, [sh(20, 1)]) }
 
-priv fn type_text(mut u: Ui, text: str) needs { std.sys.Fs } { for c in text.chars() { u.key(c, 0, terminal.KEY_PRESS, 0) } }
+pub fn type_text(mut u: Ui, text: str) needs { std.sys.Fs } { for c in text.chars() { u.key(c, 0, terminal.KEY_PRESS, 0) } }
 
 priv fn say_line(mut u: Ui, text: str) needs { std.sys.Fs } { type_text(mut u, text); u.key(terminal.KEY_ENTER, 0, terminal.KEY_PRESS, 0) }
 
