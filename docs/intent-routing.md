@@ -239,7 +239,7 @@ Pressing Enter at every question leaves Orchex exactly as it is today.
 | Which agents may it use? Only installed ones are listed | The usual one alone. No `route` lines are written |
 | Use different models for different work? Shows the four rows | No |
 | How long may an agent work before you're told? | The times in section 2 |
-| How is this project tested? Asked once per project, as `::merge` does today | Asked again at the first merge |
+| How is this project tested? Asked once per project, as the command `merge` does today | Asked again at the first merge |
 
 It doesn't ask about roles, pipelines, intents or effort. Nobody can answer those before using it. Nor does it pick a second vendor
 because one happens to be installed: finding a program isn't permission to spend on it.

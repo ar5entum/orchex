@@ -307,7 +307,7 @@ priv fn ids_path(home: str) -> str { std.path.join(home, "next-id") }
 
 pub fn quoted(s: str) -> str { "'${std.text.replace(s, "'", "'\\''")}'" }
 
-priv fn no_git(name: str) -> str { "$name is not a git project, so a session can't have its own copy of it. Run git init and commit there, or let sessions share the folder: ::isolate off" }
+priv fn no_git(name: str) -> str { "$name is not a git project, so a session can't have its own copy of it. Run git init and commit there, or let sessions share the folder: ${how_to_type("isolate off")}" }
 
 /// Starts a session, or answers why it could not.
 priv fn spawn(mut d: Daemon, mut ss: Vec<Session>, req: SpawnReq) -> Result<u32, str>

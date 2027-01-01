@@ -17,6 +17,10 @@ pub fn narrow_under(remote: bool) -> u64 { if remote { NARROW_SSH } else { NARRO
 /// side is as wide as a desktop, and on this computer only in a small window.
 pub fn is_small(cols: u64, rows: u64, remote: bool) -> bool { remote || cols < NARROW || rows < SHORT }
 
+/// How a person gives `command`, in a text that any window may show: a report stays in the chat, and that
+/// can be open on a desktop and a phone at once. So it has both ways, the ordinary window's first.
+pub fn how_to_type(command: str) -> str { "ctrl+b, then :$command (over ssh or in a narrow window: ::$command)" }
+
 /// Whether this window came in over ssh. Inside tmux or screen the answer is about where that was
 /// started, not about who is looking.
 pub fn over_ssh() -> bool needs { std.sys.Env } {

@@ -108,7 +108,7 @@ def merging(h):
     both = h.report(); both += "" if "fix-two" in both and "fix-one" in both else h.report()
     ok("two sessions changed the same line at once, each in its own copy", "TWO" in h.read(h.tree("fix-one") + "/app.txt") and "2" in h.read(h.tree("fix-two") + "/app.txt"), both)
     ok("the project's folder did not change", h.read(h.app + "/app.txt") == "one\ntwo\nthree\n" and not h.git("status", "--porcelain"))
-    ok("a report has the branch, what changed and how to merge", all(x in both for x in ("branch orchex/fix-one", "2 files changed", "a.txt", "::merge fix-one")), both)
+    ok("a report has the branch, what changed and how to merge", all(x in both for x in ("branch orchex/fix-one", "2 files changed", "a.txt", "ctrl+b, then :merge fix-one (over ssh or in a narrow window: ::merge fix-one)", "orchex merge fix-one")), both)
     ok("the commit is the person's, named after the session", h.git("log", "-1", "--format=%an %s", "orchex/fix-one") == "Person Fix one")
     _, said = h.call("list_sessions"); ok("the main chat knows which session has which worktree", "branch orchex/fix-one" in said, said)
     code, said = h.run("worktrees"); ok("one line each, and both fit for now", len(said.splitlines()) == 2 and said.count("1 ahead of main  clean  merges cleanly") == 2, said)
@@ -176,7 +176,7 @@ def resuming(h):
 
 def odd(h):
     ok = h.ok
-    good, said = h.start("Plain", "true"); ok("a project that is not in git is refused, with both ways out", not good and "git init" in said and "::isolate off" in said, said)
+    good, said = h.start("Plain", "true"); ok("a project that is not in git is refused, with both ways out", not good and "git init" in said and "ctrl+b, then :isolate off (over ssh or in a narrow window: ::isolate off)" in said, said)
     h.call("set_worktrees", project=h.name, text="off"); good, said = h.start("Plain", "echo x > x.txt"); h.report()
     ok("with worktrees off it works in the folder, and says so", good and "project's own folder" in said and h.read(h.app + "/x.txt"), said)
     h.call("set_worktrees", project=h.name, text="on"); h.git("init", "-q"); good, said = h.start("Early", "true"); rep = h.report()

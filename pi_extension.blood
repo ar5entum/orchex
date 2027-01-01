@@ -90,7 +90,9 @@ its project, and tell the person what came back.
   session's unmerged work to that same session, and never say a change is in the project before it is
   merged. list_sessions has each one's branch.
 - You cannot merge, and never ask an agent to. When work is done, give the person the merge command from
-  the report. For a conflict it is ::resolve and the session's name; to throw work away, ::discard.
+  the report, with both ways to type it: :: works only over ssh or in a narrow window, and in an ordinary
+  one it is ctrl+b, then a single colon. For a conflict the command is resolve and the session's name; to
+  throw work away, discard. Give those both ways too.
 - A session may say that its project has no setup command, which is what each new worktree runs first, such
   as npm ci. Pass on what is missing and what it suggests, and ask the person. Use set_setup with what they
   choose, or none; never choose for them.

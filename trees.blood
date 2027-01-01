@@ -288,7 +288,7 @@ priv fn summary(t: Tree) -> str needs { std.sys.Env, std.sys.Process } {
     let more = ""
     for l in names.lines() { if files.len() < 8 { if !l.is_empty() { files.push(l.clone()) } } else { more = ", ..." } }
     let stat = git_text(t.repo, ["diff", "--shortstat", range])
-    "On branch ${t.branch}, not merged: ${plural(n, "commit")}, ${stat.trim()} (${std.text.join(files, ", ")}$more). To merge it the person types: ::merge ${short_name(t)}, or in a shell: orchex merge ${short_name(t)}"
+    "On branch ${t.branch}, not merged: ${plural(n, "commit")}, ${stat.trim()} (${std.text.join(files, ", ")}$more). To merge it the person types ${how_to_type("merge ${short_name(t)}")}, or in a shell: orchex merge ${short_name(t)}"
 }
 
 /// Commits what session `sid` left in its worktree and tells the daemon what the branch has now.

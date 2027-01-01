@@ -82,7 +82,7 @@ priv fn ask_setup(home: str, sid: u32, t: Tree, names: Vec<str>, offer: str) -> 
     let name = base_name(t.project)
     let path = std.path.join(home, "config")
     let why = "$name has no setup command, and a new worktree of it lacks ${std.text.join(names, ", ")}."
-    let _ = call_daemon(home, sid, Call { op: "setup_ask", text: "$why ${if offer.is_empty() { "" } else { "Suggested: $offer\n" }}The person answers with ::setup COMMAND, or ::setup none to go without, or by telling the main chat. The session starts once they have, and after ${ASK_SECONDS / 60} minutes without it." })
+    let _ = call_daemon(home, sid, Call { op: "setup_ask", text: "$why ${if offer.is_empty() { "" } else { "Suggested: $offer\n" }}The person answers by telling the main chat, or with ${how_to_type("setup COMMAND")}; the command none goes without. The session starts once they have, and after ${ASK_SECONDS / 60} minutes without it." })
     std.sys.Stdio.eprintln("\n$why\nWhat should run in each new worktree?${if offer.is_empty() { " Type a command, or none." } else { " Press Enter for the one below, or type another, or none.\n\n  $offer" }}\n")
     let end = wall_seconds() + ASK_SECONDS
     while wall_seconds() < end {

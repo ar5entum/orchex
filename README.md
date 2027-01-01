@@ -47,7 +47,7 @@ Put the `orchex` file somewhere on your `PATH`, and check what it finds:
    several projects fit, it asks.
 3. Keep talking, or leave with `ctrl+b d`. The agent goes on without you, and its report arrives in the chat.
 4. The report names the command that merges the work. Press `ctrl+b`, then type `:merge fix-login-redirect`, or run
-   `orchex merge fix-login-redirect` in a shell. On a phone it is `::merge`. Until you do, your own folder hasn't changed.
+   `orchex merge fix-login-redirect` in a shell. Over ssh or in a narrow window, type `::merge fix-login-redirect` instead. Until you do, your own folder hasn't changed.
 
 The first time you merge in a project, Orchex asks how to test it. A new copy of a project has no `.env` or `node_modules`, so it may
 also ask for [a command that brings them](#setting-up-a-worktree). `ctrl+b ?` shows every key.
@@ -137,11 +137,17 @@ Connect with any ssh app and run `orchex`. Nothing has to be set. Over ssh, a wi
 at a time, the session, the project list or the terminal, on every row but the last; on the computer itself that
 starts under 70. From 24 rows, `below` shows the session and the terminal together.
 
-Everything works with ordinary characters. Type `::` in a session, or `:` in the list, then a word and enter.
+**`::` is for ssh and narrow windows.** There, type `::` in a session, then a word and enter, so that a phone needs only ordinary
+characters. **In an ordinary window on the computer, press `ctrl+b`, then type `:` and the word.** There `::` is just text, which goes
+to the program in front of you. The commands are the same:
 
-`::` is live over ssh at any size, so also with the phone on its side. On the computer itself it is live only in a
-window under 70 columns or 18 rows; in any other, `::` is just text and `ctrl+b :` opens the same command line. The
-bottom line says `:: menu` wherever it is live.
+| Where | Type |
+| --- | --- |
+| An ordinary window on the computer | `ctrl+b`, then `:trees` |
+| Over ssh, at any size, or a window under 70 columns or 18 rows | `::trees` |
+| In the project list, anywhere | `:trees` |
+
+The bottom line says `:: menu` wherever `::` works.
 
 | Word | Does |
 | --- | --- |
@@ -176,13 +182,13 @@ Run `orchex` outside tmux, or as `SSH_TTY=1 orchex`.
 With a window open on the computer too, the one you type in sets the size.
 
 **Known limitation:** if both show the same session, a key typed on the computer scrambles it on the phone, and the other
-way round, until you type there or leave and open Orchex again (`ctrl+b d` or `::leave`, then `orchex`). This is deliberate:
+way round, until you type there or leave and open Orchex again (`ctrl+b d`, or `::leave` on the phone, then `orchex`). This is deliberate:
 fixing it would mean sending every window each new size in order with the output, which isn't worth it. `tools/phone_check.py` lists it as known.
 
 If the screen looks wrong or `::` does nothing, connect again and, before opening Orchex, run `orchex size` on the phone. It
 compares the size the system reports with the terminal's own answer, shows which layout that gets, and asks you to type
-`::` to see what the keyboard really sends. The report is kept in `~/.orchex/size-report.txt`. In Orchex, `::size` or
-`ctrl+b :size` shows the size and layout.
+`::` to see what the keyboard really sends. The report is kept in `~/.orchex/size-report.txt`. In Orchex, the command
+`size` shows the size and layout.
 
 ## Scrolling
 
@@ -190,7 +196,7 @@ Swipe, or turn the wheel, over the main chat, an agent or a terminal. It stays w
 arrives, and a line at the bottom says so until you are back at the end: Pi's and Claude's own "jump" line, which you can
 tap, or `↓ 12 newer lines` from Orchex where the program keeps no history itself.
 
-`::scroll -10` goes back ten lines and `::scroll 10` forward, `::scroll` alone is ten back, `::top` and `::bottom` go to
+As [commands](#from-a-phone), `scroll -10` goes back ten lines and `scroll 10` forward, `scroll` alone is ten back, `top` and `bottom` go to
 the ends. Enter alone in the command line repeats the last one. Pi counts lines exactly; Claude moves by its own wheel
 step, about twice as far.
 
@@ -306,14 +312,17 @@ works in `~/.orchex/trees/<project>/fix-login` on `orchex/fix-login`.
 When a session finishes its turn, Orchex commits what is there to its branch, in your name, and the report has the branch,
 what changed and the command to merge it. Nothing is ever merged by itself, and agents can't do it.
 
+The commands in the middle column are typed after `ctrl+b`, or with `::` in place of `:` over ssh or in a narrow window; see
+[From a phone](#from-a-phone).
+
 | In a shell | In Orchex | Does |
 | --- | --- | --- |
-| `orchex worktrees` | `::trees` | one line each: session, branch, commits ahead, uncommitted changes, whether it merges now |
-| `orchex worktrees <name>` | `::trees NAME` | one of them: its folder, commits, files and history |
-| `orchex merge <name>...` | `::merge NAME` | merges them one after the other; `--all` for every one with something new |
-| `orchex resolve <name>` | `::resolve NAME` | has the session in that worktree sort out its conflicts |
-| `orchex discard <name>` | `::discard NAME` | closes the session and removes its worktree and branch |
-| `orchex worktrees prune` | `::prune` | removes the worktrees that are merged and whose session is closed |
+| `orchex worktrees` | `:trees` | one line each: session, branch, commits ahead, uncommitted changes, whether it merges now |
+| `orchex worktrees <name>` | `:trees NAME` | one of them: its folder, commits, files and history |
+| `orchex merge <name>...` | `:merge NAME` | merges them one after the other; `--all` for every one with something new |
+| `orchex resolve <name>` | `:resolve NAME` | has the session in that worktree sort out its conflicts |
+| `orchex discard <name>` | `:discard NAME` | closes the session and removes its worktree and branch |
+| `orchex worktrees prune` | `:prune` | removes the worktrees that are merged and whose session is closed |
 
 A name can also be a session's number, or `<project>/<name>` where two projects have the same one.
 
@@ -329,7 +338,7 @@ What happened to each worktree, with commits and test results, is in `~/.orchex/
 ### Setting up a worktree
 
 A new worktree has only what is in git: no `.env`, no `node_modules`. Give the project a command that brings them, with
-`::setup`, through the main chat, or in the config. In it `$ORCHEX_PROJECT` is the project's own folder:
+the command `setup`, through the main chat, or in the config. In it `$ORCHEX_PROJECT` is the project's own folder:
 
     project.billing.setup = cp "$ORCHEX_PROJECT/.env" . && npm ci
     project.billing.setup_minutes = 20      10 unless given
@@ -353,7 +362,7 @@ Good to know:
 - Terminals open in the project's folder, not in a worktree.
 - It is not a sandbox. An agent can still write elsewhere, and ports, databases and caches are shared as before.
 - A project that is not in git is refused, as its sessions could overwrite each other. Run `git init` and commit, or let them
-  share the folder with `::isolate off`. In the config that is `project.<name>.worktrees = off`, or `worktrees = off` for all.
+  share the folder with the command `isolate off`. In the config that is `project.<name>.worktrees = off`, or `worktrees = off` for all.
 
 ## Swarms
 
