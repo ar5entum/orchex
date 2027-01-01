@@ -15,30 +15,37 @@ git and the merge are real. The main chat and the agent are scripted, and say so
 
 ## Install
 
-You need:
+    curl -fsSL https://raw.githubusercontent.com/ar5entum/orchex/main/install.sh | bash
 
-- **A Mac with Apple silicon**, which is where it is used and tested. Blood also supports Linux on x86-64 and arm64, but Orchex
-  hasn't been tried there. Intel Macs aren't supported.
-- **git**, and on a Mac the Xcode Command Line Tools: `xcode-select --install`.
-- **[Pi](https://pi.dev)**, installed and signed in to a model. The conductor runs on it.
-- **[Claude Code](https://code.claude.com/docs)**, installed and signed in, for the agents. [Another program](#harnesses) can take its place.
+**Run the same line again to update.** It replaces the program and nothing else: your settings, notes, worktrees and logs in `~/.orchex` are
+never touched, and if you have the newest already it says so. An open Orchex goes on with the old version until you leave
+(`ctrl+b d`) and run `orchex` again; `orchex stop` first renews its background process too, which ends your sessions.
 
-Orchex starts these programs as they are and uses their own sign-ins. It never asks for a key. What the agents use is billed
-by, or counts towards, those accounts.
+It downloads the source of the newest commit, checks it, builds it, and puts one file in `~/.local/bin`. It never uses sudo. If something
+is missing it says what it would install and where, and asks first:
 
-Install the Blood version Orchex is built with, then build:
+- **[Blood](https://blood-lang.org)**, the language it is built with, at the version it needs.
+- **[Pi](https://pi.dev)**, which the conductor runs on.
+- **[Claude Code](https://code.claude.com/docs)**, if you have none of the [agent programs](#harnesses).
 
-    curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.23
-    export PATH="$HOME/.blood/bin:$PATH"
+Sign in to Pi and your agent program once by themselves. Orchex starts them as they are and never asks for a key. What the agents use is
+billed by, or counts towards, those accounts.
 
-    git clone https://github.com/ar5entum/orchex
-    cd orchex
-    blood pkg fetch
-    blood build -o orchex
+Options go after `bash -s --`, as in `... | bash -s -- --dry-run`:
 
-Put the `orchex` file somewhere on your `PATH`, and check what it finds:
+| Option | Does |
+| --- | --- |
+| `--dry-run` | says what it would do and changes nothing |
+| `--version REF` `--branch NAME` | installs a certain commit or tag, or a branch's newest commit |
+| `--prefix DIR` | installs `DIR/bin/orchex` instead |
+| `--yes` | installs what is missing without asking |
+| `--add-path` | adds the folder to `PATH` in your shell's profile, once; without it you are shown the line |
+| `--uninstall` | removes the program and that line; `~/.orchex` stays |
 
-    orchex doctor
+It works on **Macs with Apple silicon and macOS 15 or newer**, with the Xcode Command Line Tools (`xcode-select --install`), which is where Orchex is
+used and tested. Linux on x86-64 and arm64 needs clang 16 or newer, and hasn't been tried. Intel Macs aren't supported. Sessions also need git.
+
+To build it yourself, in a clone: `blood pkg fetch`, then `blood build -o orchex`, with Blood 0.0.23.
 
 ## First run
 
@@ -432,13 +439,14 @@ A worktree is not a sandbox: an agent's shell can still reach the rest of your c
 
 ## Building
 
-[Install](#install) has the steps. `blood test` runs the unit tests, and these run the built program, away from your own Orchex and
+[Install](#install) says how. `blood test` runs the unit tests, and these run the built program, away from your own Orchex and
 without any real agent:
 
 - `python3 tools/swarm_check.py ./orchex`: swarms
 - `python3 tools/tree_check.py ./orchex`: worktrees and merging, with real git
 - `python3 tools/harness_check.py ./orchex`: harnesses, doctor and the splash
 - `python3 tools/settings_check.py ./orchex`: settings and `orchex config`; needs tmux
+- `python3 tools/install_check.py`: `install.sh`, in throwaway homes; downloads from GitHub
 - `python3 tools/phone_check.py ./orchex`: phone sizes; needs tmux
 
 To record the demo again after a change to the interface, install [vhs](https://github.com/charmbracelet/vhs) (`brew install vhs`) and tmux, then run
