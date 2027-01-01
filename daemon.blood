@@ -1090,7 +1090,7 @@ priv fn answer(mut d: Daemon, mut ss: Vec<Session>, sid: u32, c: Call) -> Result
     conductor_call(mut d, mut ss, c)
 }
 
-priv fn wall_seconds() -> u64 needs { std.sys.Clock } { (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000_000).to_u64() }
+pub fn wall_seconds() -> u64 needs { std.sys.Clock } { (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000_000).to_u64() }
 
 /// Looks for projects in a process of its own.
 priv fn scan_soon() needs { std.sys.Process } { run_apart(["scan"]) }

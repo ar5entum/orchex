@@ -1213,8 +1213,7 @@ pub fn ids_text(ids: Vec<u32>) -> str {
 pub enum Left { Asked, Lost, Outdated }
 
 /// Runs the UI on daemon socket `sock` until the user leaves or it can't go on.
-/// `fresh` is whether this run started the background process.
-pub fn run_ui(home: str, sock: i32, add: str, fresh: bool)
+pub fn run_ui(home: str, sock: i32, add: str)
     -> Left
     needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Clock }
 {
@@ -1249,17 +1248,30 @@ pub fn run_ui(home: str, sock: i32, add: str, fresh: bool)
     let mouse = true
     let noted: (u64, u64) = (0, 0)
     let swipes: Vec<str> = []
-    let splash = shows_splash(Scene {
-        fresh, tty: h.is_tty(), term: std.sys.Env.var("TERM") ?? "", env: std.sys.Env.var("ORCHEX_SPLASH") ?? "",
-        setting: splash_setting(read_or_empty(std.path.join(home, "config"))), cols: scr.cols.to_u64(), rows: scr.rows.to_u64(),
+    let config = read_or_empty(std.path.join(home, "config"))
+    let clock = wall_seconds()
+    let splash_ns = splash_ms(config, std.text.parse_u64(read_or_empty(splash_path(home)).trim()) ?? 0, clock) * 1_000_000
+    let splash = splash_ns > 0 && shows_splash(Scene {
+        tty: h.is_tty(), term: std.sys.Env.var("TERM") ?? "", env: std.sys.Env.var("ORCHEX_SPLASH") ?? "",
+        setting: splash_value(config, "splash"), cols: scr.cols.to_u64(), rows: scr.rows.to_u64(),
     })
-    // When it goes, once it is on screen.
-    let splash_end: u64 = 0
+    // When it came and goes and its next frame is due, once it is on screen.
+    let (splash_from, splash_end, splash_next) = (0u64, 0u64, 0u64)
+    let field = new_field(0, 0, 0, u.theme)
+    // What was typed over the splash before the sessions had arrived. It goes to the chat once that is there.
+    let held: Vec<terminal.Event> = []
+    let hold = splash
     while !u.quit && !u.lost && !u.outdated {
         u.now = std.perf.now_ns()
         if u.now >= next_look { u.follow_system(); next_look = u.now + APPEARANCE_NS }
         u.cols = scr.cols.to_u64()
         u.rows = scr.rows.to_u64()
+        if hold && (u.open != 0 || (splash_from != 0 && u.now >= splash_from + HOLD_NS)) {
+            hold = false
+            for ev in held { u.host_event(ev, scr) }
+            held.clear()
+            pressed = true
+        }
         if noted != (u.cols, u.rows) { noted = (u.cols, u.rows); note_window(home, u.cols, u.rows, u.remote) }
         u.fit_panes()
         if u.greeted && u.floats != floats_kept {
@@ -1283,15 +1295,23 @@ pub fn run_ui(home: str, sock: i32, add: str, fresh: bool)
         // A program that prints a lot must not fill a phone's slow link with frames nobody sees.
         let draw_at = if u.small() && !pressed && u.now < shown + FRAME_NS { shown + FRAME_NS } else { 0 }
         if splash {
-            // Once, and by now the main chat is being started behind it.
+            // By now the main chat is being started behind it, or the sessions are on their way.
             if splash_end == 0 {
-                draw_splash(mut scr.grid, u.cols, u.rows, u.now, u.theme)
+                let _ = save_text(splash_path(home), "$clock\n")
+                field = new_field(u.cols, u.rows, u.now, u.theme)
+                draw_splash(mut scr.grid, u.cols, u.rows, u.theme)
+                splash_from = u.now
+                splash_end = u.now + splash_ns
+            }
+            if u.now >= splash_end { splash = false; pressed = true; continue }
+            if u.now >= splash_next {
+                field.draw(mut scr.grid, (u.now - splash_from) / 1_000_000, (splash_end - u.now) / 1_000_000)
                 rev += 1
                 let n = scr.present(rev)
                 if !h.show(mut scr, n) { break }
-                splash_end = u.now + SPLASH_NS
+                // From now and not from when it was due: a slow link gets fewer frames, not a queue of them.
+                splash_next = std.perf.now_ns() + SPLASH_STEP_NS
             }
-            if u.now >= splash_end { splash = false; pressed = true; continue }
         } else if draw_at == 0 {
             u.draw(mut scr.grid)
             rev += 1
@@ -1299,7 +1319,7 @@ pub fn run_ui(home: str, sock: i32, add: str, fresh: bool)
             if !h.show(mut scr, n) { break }
             if n > 0 { shown = u.now; pressed = false }
         }
-        let ready = wake.wait_host(mut h, sock, u.nap(scr.esc_due, next_look, if splash { splash_end } else { draw_at }))
+        let ready = wake.wait_host(mut h, sock, u.nap(scr.esc_due, next_look, if splash { std.num.min(splash_end, splash_next) } else if held.len() > 0 { splash_from + HOLD_NS } else { draw_at }))
         if ready < 0 { break }
         u.now = std.perf.now_ns()
         if (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0 {
@@ -1326,6 +1346,7 @@ pub fn run_ui(home: str, sock: i32, add: str, fresh: bool)
                     if !(skip is .Stay) { splash = false }
                     if !(skip is .EndAndPass) { continue }
                 }
+                if hold && u.open == 0 { held.push(move ev); continue }
                 u.host_event(ev, scr)
             }
         } else if scr.esc_due != 0 && u.now >= scr.esc_due {

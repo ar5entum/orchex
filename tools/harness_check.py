@@ -195,29 +195,43 @@ def doctor():
     return "doctor", out
 
 
-def splash(name, want, again=False, config="", env={}, during=None, size=(100, 30)):
+def splash(name, want, again=False, rested=False, config="", env={}, during=None, size=(100, 30), length=1.5):
     home = Home(); out = []
     ok = lambda what, good, seen="": out.append((bool(good), what if good else f"{what}\n{seen}"))
     if config: home.write("config", config)
     try:
         if again: w = Window(home); w.read(1.5); w.close()
+        if rested: home.write("splash-at", str(int(time.time()) - 61))
         w = Window(home, *size, **env)
         try:
             if during:
                 while not w.splash() and time.time() < w.begun + 3: w.read(0.02)
                 during(w)
-            w.read(1.6); at, normal = w.splash(), w.normal()
+            w.read(2.2); at, normal = w.splash(), w.normal()
             ok("the splash shows" if want else "no splash", (at is not None) == want, f"splash {at}, normal {normal}")
             ok("the normal screen follows", normal is not None)
             if want and normal:
                 stay = normal - at
-                ok(f"after {stay:.2f} s", stay < 0.35 if during else 0.7 < stay <= 1.0, f"stayed {stay}")
+                ok(f"after {stay:.2f} s", stay < 0.35 if during else length - 0.2 < stay <= length + 0.1, f"stayed {stay}")
             if during:
                 shown = b"".join(b for _, b in w.out).decode(errors="replace")
-                ok("it is drawn once", shown.count("╔═╗╦═╗╔═╗╦ ╦╔═╗═╗ ╦") <= 2)
+                ok("the wordmark is drawn once", shown.count("╔═╗╦═╗╔═╗╦ ╦╔═╗═╗ ╦") <= 2)
         finally: w.close()
     finally: home.close()
     return f"splash, {name}", out
+
+
+def typed():
+    """A letter typed over the splash ends it and arrives in the main chat, whose stand-in prints what it gets."""
+    home = Home()
+    try:
+        w = Window(home); w.read(1.6); w.close(); w = Window(home)
+        try:
+            while not w.splash() and time.time() < w.begun + 3: w.read(0.02)
+            n = len(w.out); w.type(b"zqx"); w.read(1.0); after = b"".join(b for _, b in w.out[n:]).decode(errors="replace")
+            return "splash, typing over it", [("zqx" in re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", after), "what was typed reaches the main chat")]
+        finally: w.close()
+    finally: home.close()
 
 
 def piped():
@@ -232,10 +246,12 @@ def piped():
 
 def main():
     jobs = [registry, doctor, piped,
-        lambda: splash("first start", True), lambda: splash("coming back", False, again=True),
+        lambda: splash("first start", True), lambda: splash("coming back at once, shorter", True, again=True, length=0.6), lambda: splash("coming back after a minute", True, again=True, rested=True),
         lambda: splash("ORCHEX_SPLASH=off", False, env={"ORCHEX_SPLASH": "off"}), lambda: splash("splash = off", False, config="splash = off\n"),
+        lambda: splash("splash_seconds = 0", False, config="splash_seconds = 0\n"), lambda: splash("splash_seconds = 0.8", True, config="splash_seconds = 0.8\n", length=0.8),
+        lambda: splash("coming back, splash_quick_seconds = 0", False, again=True, config="splash_quick_seconds = 0\n"),
         lambda: splash("TERM=dumb", False, env={"TERM": "dumb"}), lambda: splash("a tiny window", False, size=(22, 12)),
-        lambda: splash("a key", True, during=lambda w: w.type(b" ")), lambda: splash("a resize", True, during=lambda w: w.size(90, 28))]
+        lambda: splash("a key", True, during=lambda w: w.type(b" ")), lambda: typed(), lambda: splash("a resize", True, during=lambda w: w.size(90, 28))]
     bad = n = 0
     with ThreadPoolExecutor(6) as pool:
         for name, out in pool.map(lambda j: j(), jobs):

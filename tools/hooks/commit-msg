@@ -1,0 +1,4 @@
+#!/bin/sh
+# Keeps credits that tools add for themselves out of commit messages. Trailers for people stay.
+# Turned on with: git config core.hooksPath tools/hooks
+sed -E -e '/^[Cc]o-[Aa]uthored-[Bb]y:.*<no-?reply@/d' -e '/^[^A-Za-z]*Generated with \[/d' "$1" > "$1.clean" && cat "$1.clean" > "$1"; rm -f "$1.clean"

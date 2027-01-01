@@ -1,46 +1,58 @@
 namespace orchex
 
-priv fn first_start() -> Scene { Scene { fresh: true, tty: true, term: "xterm-256color", cols: 100, rows: 30 } }
+priv fn opened() -> Scene { Scene { tty: true, term: "xterm-256color", cols: 100, rows: 30 } }
 
-test "the splash is for a first start in a real terminal" {
-    assert shows_splash(first_start())
-    let s = first_start()
-    s.fresh = false
-    assert !shows_splash(s)
-    s = first_start()
+test "the splash is for a real terminal" {
+    assert shows_splash(opened())
+    let s = opened()
     s.tty = false
     assert !shows_splash(s)
-    for term in ["", "dumb"] { s = first_start(); s.term = term.clone(); assert !shows_splash(s) }
+    for term in ["", "dumb"] { s = opened(); s.term = term.clone(); assert !shows_splash(s) }
 }
 
 test "either switch turns the splash off, and neither turns it on" {
     for off in ["off", "OFF", "0", "no", " false ", "never"] {
-        let s = first_start()
+        let s = opened()
         s.env = off.clone()
         assert !shows_splash(s)
-        s = first_start()
+        s = opened()
         s.setting = off.clone()
         s.env = "on"
         assert !shows_splash(s)
     }
-    let s = first_start()
+    let s = opened()
     s.env = "on"
-    s.fresh = false
+    s.tty = false
     assert !shows_splash(s)
-    assert splash_setting("theme = nord\nsplash = off\n") == "off"
-    assert splash_setting("# splash = off\n") == ""
+    assert splash_value("theme = nord\nsplash = off\n", "splash") == "off"
+    assert splash_value("# splash = off\n", "splash") == ""
 }
 
 test "a window without room gets no splash" {
     for (cols, rows, want) in [(40u64, 20u64, true), (23, 7, true), (22, 30, false), (100, 6, false)] {
-        let s = first_start()
+        let s = opened()
         s.cols = cols
         s.rows = rows
         assert shows_splash(s) == want
     }
 }
 
-test "the splash takes under a second" { assert SPLASH_NS < 1_000_000_000 }
+test "the splash takes a second and a half, and less for someone going in and out" {
+    assert splash_ms("", 0, 5000) == 1500 && splash_ms("", 5000, 5060) == 1500
+    assert splash_ms("", 5000, 5000) == 600 && splash_ms("", 5000, 5059) == 600
+    // A clock set back is no reason to cut it short.
+    assert splash_ms("", 9000, 5000) == 1500
+}
+
+test "the config sets both times, and 0 is not at all" {
+    for (config, full, quick) in [("splash_seconds = 3", 3000u64, 600u64), ("splash_seconds = 0", 0, 0), ("splash_quick_seconds = 0", 1500, 0),
+        ("splash_seconds = 0.4", 400, 400), ("splash_seconds = 2\nsplash_quick_seconds = .25", 2000, 250), ("splash_seconds = soon", 1500, 600),
+        ("splash_seconds = -1", 1500, 600), ("splash_seconds = 99999999999", 10_000, 600)] {
+        assert splash_ms(config, 0, 5000) == full
+        assert splash_ms(config, 4990, 5000) == quick
+    }
+    assert seconds_ms("1.2345") == .Some(1234) && seconds_ms("2.") == .Some(2000) && seconds_ms(".") is .None && seconds_ms("") is .None
+}
 
 priv fn stroke(code: u32, kind: u8) -> terminal.Event { .Key { code, mods: 0, kind } }
 
@@ -53,23 +65,54 @@ test "any key ends the splash, and what was typed is not lost" {
     assert splash_event(stroke(terminal.KEY_ENTER, terminal.KEY_RELEASE)) is .Stay
 }
 
-priv fn ink_in(y: u64) -> u64 {
-    let n: u64 = 0
-    for c in noise_row(y, 100, 40, 7).chars() { if c != ' ' { n += 1 } }
-    n
+priv fn picture(g: terminal.Grid, cols: u64, rows: u64) -> str {
+    let out = ""
+    for y in 0..rows { for x in 0..cols { out.push(terminal.cell_text(g, x, y)) }; out.push("\n") }
+    out
 }
 
-test "the splash is the wordmark, whole, over noise that thickens downwards" {
+priv fn inked(s: str) -> u64 { let n: u64 = 0; for c in s.chars() { if c != ' ' && c != '\n' { n += 1 } }; n }
+
+test "the splash is the wordmark, whole, in a field that moves, has both blobs and gaps, and goes" {
     for (cols, rows) in [(23u64, 7u64), (40, 20), (77, 44), (200, 60)] {
-        let g = terminal.new_grid(cols, rows)
-        draw_splash(mut g, cols, rows, 7, blood_dark())
-        for i in 0..BRAND.len() {
-            let drawn = ""
-            for x in 0..BRAND_W { drawn.push(terminal.cell_text(g, (cols - BRAND_W) / 2 + x, (rows - BRAND.len()) / 2 + i)) }
-            assert drawn == BRAND[i]
+        for seed in [1u64, 7, 99] {
+            let g = terminal.new_grid(cols, rows)
+            let f = new_field(cols, rows, seed, blood_dark())
+            draw_splash(mut g, cols, rows, blood_dark())
+            f.draw(mut g, 0, 1000)
+            let first = picture(g, cols, rows)
+            f.draw(mut g, 400, 600)
+            let later = picture(g, cols, rows)
+            for i in 0..BRAND.len() {
+                let drawn = ""
+                for x in 0..BRAND_W { drawn.push(terminal.cell_text(g, (cols - BRAND_W) / 2 + x, (rows - BRAND.len()) / 2 + i)) }
+                assert drawn == BRAND[i]
+            }
+            if rows >= 20 {
+                assert first != later
+                let part = inked(later) * 100 / (cols * rows)
+                assert part > 15 && part < 90
+                let dense: u64 = 0
+                for c in later.chars() { if c == '#' || c == '*' || c == '%' || c == '@' { dense += 1 } }
+                assert dense > 0
+            }
+            f.draw(mut g, 1000, 0)
+            let marks: u64 = 0
+            for row in BRAND { marks += inked(row) }
+            assert inked(picture(g, cols, rows)) == marks
         }
     }
-    assert ink_in(1) < ink_in(20) && ink_in(20) < ink_in(39)
-    assert noise_row(5, 80, 40, 1) == noise_row(5, 80, 40, 1) && noise_row(30, 80, 40, 1) != noise_row(30, 80, 40, 2)
     assert blend(0x000000, 0xffffff, 0) == 0 && blend(0x102030, 0xffffff, 256) == 0xffffff
+}
+
+test "the splash is in the theme's accent, or its text colour where that is too faint" {
+    let other: u64 = 0
+    for t in all_themes() {
+        let c = splash_ink(t)
+        assert c == t.accent || c == t.fg
+        if c != t.accent { other += 1 }
+        if t.name == "blood" || t.name == "blood_light" || t.name == "catppuccin" || t.name == "catppuccin-latte" { assert c == t.accent }
+        if t.name == "ayu_light" { assert c == t.fg }
+    }
+    assert other > 0 && other < 16
 }

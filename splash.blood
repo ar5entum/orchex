@@ -1,14 +1,52 @@
-/// The splash: the wordmark over noise, for a moment, when Orchex itself has just been started. It is
-/// one frame, drawn while the background process and the main chat start, so nothing waits for it.
+/// The splash: the wordmark in a slowly moving field of noise, each time Orchex is opened. Everything else
+/// starts or loads behind it, so it delays what is seen and never the work.
 namespace orchex
 
-/// How long it stays. Any key ends it sooner.
-pub const SPLASH_NS: u64 = 900_000_000
+/// How long it stays unless the config says otherwise. Any key ends it sooner.
+pub const SPLASH_MS: u64 = 1500
+/// How long when the last one was under `SPLASH_REST_S` ago: someone going in and out wants the chat.
+pub const SPLASH_QUICK_MS: u64 = 600
+pub const SPLASH_REST_S: u64 = 60
+/// The longest the config can ask for.
+priv const SPLASH_MOST_MS: u64 = 10_000
+/// The end of that time, in which the field thins out to nothing.
+priv const FADE_MS: u64 = 250
+
+/// How long keys typed over it wait for the sessions, which normally takes milliseconds.
+pub const HOLD_NS: u64 = 3_000_000_000
+
+/// From one frame to the next, 10 a second: the field moves so little that more would show nothing.
+pub const SPLASH_STEP_NS: u64 = 100_000_000
+
+/// A time as the config has it, in seconds such as `1.5`, as milliseconds. None for anything else.
+pub fn seconds_ms(text: str) -> Option<u64> {
+    let (whole, part, dot) = ("", "", false)
+    for c in text.chars() {
+        if c == '.' && !dot { dot = true; continue }
+        if c < '0' || c > '9' { return .None }
+        if dot { part.push_char(c) } else { whole.push_char(c) }
+    }
+    if whole.is_empty() && part.is_empty() { return .None }
+    if whole.len() > 6 { return .Some(SPLASH_MOST_MS) }
+    let n = std.text.parse_u64(if whole.is_empty() { "0" } else { whole }) ?? 0
+    let thousandths = std.text.parse_u64("${part}000"[0..3]) ?? 0
+    .Some(std.num.min(n * 1000 + thousandths, SPLASH_MOST_MS))
+}
+
+/// How many milliseconds this one stays, 0 for not at all, from the config and from when the last was
+/// shown and the time now, in seconds; `last` is 0 for never. A quick one is never the longer of the two,
+/// so `splash_seconds = 0` alone is enough to be rid of both.
+pub fn splash_ms(config: str, last: u64, now: u64) -> u64 {
+    let full = seconds_ms(splash_value(config, "splash_seconds")) ?? SPLASH_MS
+    if last == 0 || now < last || now - last >= SPLASH_REST_S { return full }
+    std.num.min(seconds_ms(splash_value(config, "splash_quick_seconds")) ?? SPLASH_QUICK_MS, full)
+}
+
+/// When the last one was shown.
+pub fn splash_path(home: str) -> str { std.path.join(home, "splash-at") }
 
 /// What decides whether it is shown.
 pub struct Scene {
-    /// This run started the background process, so it is not coming back to one.
-    pub fresh: bool,
     /// Both standard input and output are a terminal.
     pub tty: bool,
     pub term: str,
@@ -25,14 +63,14 @@ priv fn says_off(s: str) -> bool {
 }
 
 pub fn shows_splash(s: Scene) -> bool {
-    s.fresh && s.tty && !s.term.is_empty() && s.term != "dumb" && !says_off(s.env) && !says_off(s.setting)
+    s.tty && !s.term.is_empty() && s.term != "dumb" && !says_off(s.env) && !says_off(s.setting)
         && s.cols >= BRAND_W + 4 && s.rows >= BRAND.len() + 4
 }
 
-/// The value of `splash` in the config, or empty.
-pub fn splash_setting(config: str) -> str {
+/// The value of `name` in the config, or empty.
+pub fn splash_value(config: str, name: str) -> str {
     let out = ""
-    for raw in config.lines() { if config_line(raw) is .Some((key, val)) && key == "splash" { out = val } }
+    for raw in config.lines() { if config_line(raw) is .Some((key, val)) && key == name { out = val } }
     out
 }
 
@@ -62,38 +100,143 @@ pub fn blend(a: u32, b: u32, part: u32) -> u32 {
     out
 }
 
+/// How bright a colour is to the eye, 0 to 65025.
+priv fn light_of(c: u32) -> u32 {
+    let (r, g, b) = ((c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff)
+    (r * r * 54 + g * g * 183 + b * b * 19) / 256
+}
+
+/// The colour of the splash: the theme's accent, which every theme has. Some are too faint on their own
+/// background to read a word in, under 3 to 1; those get the theme's text colour.
+pub fn splash_ink(t: Theme) -> u32 {
+    let (a, b) = (light_of(t.accent) + 3251, light_of(t.bg) + 3251)
+    if std.num.max(a, b) >= std.num.min(a, b) * 3 { t.accent } else { t.fg }
+}
+
 /// From nothing to dense.
-priv const RAMP: str = "  ..:;-=+*#%@"
+priv const RAMP: str = " .:-=+*#%@"
+/// How much of the accent each step of the ramp has, of 256. Neighbours share one: a colour change costs
+/// more to send than the character does.
+priv const TINT: [u32; 10] = [0, 44, 44, 72, 72, 104, 104, 136, 136, 160]
+/// The noise is a square of random numbers this wide, which repeats.
+priv const SIDE: u64 = 32
+/// Across for each down: a cell is twice as high as it is wide, so the blobs come out round.
+priv const STEP: u64 = 2
+priv const BLOBS: u64 = 3
+/// Blobs are placed in 16ths of a sample, or they would jump from column to column at this speed.
+priv const FINE: u64 = 16
+/// How far past its step of the ramp a cell has to be to change, of 256, so that edges do not flicker.
+priv const STICK: u32 = 5
 
-/// A number that looks random and is always the same for the same place and seed.
-priv fn grain(x: u64, y: u64, seed: u64) -> u64 {
-    let h = (x * 374_761_393 + y * 668_265_263 + seed % 1_000_003 * 97_531) % 4_294_967_296
-    h = ((h ^ (h >> 13)) * 1_274_126_177) % 4_294_967_296
-    (h ^ (h >> 16)) & 0xff
+/// The moving field: two octaves of value noise drifting apart, and a few large blobs that drift and swell
+/// and shrink. It is worked out at every second column and row by row, and the columns between are the mean.
+/// All it needs is made once, here; a frame allocates nothing.
+pub struct Field {
+    cols: u64,
+    rows: u64,
+    noise: Vec<u8>,
+    /// A wave from 0 to 256 and back, and the curve that rounds off the noise.
+    wave: Vec<u32>,
+    ease: Vec<u32>,
+    /// Where each blob starts on its ways across, down and out.
+    phase: Vec<u64>,
+    line: Vec<u32>,
+    /// The step of the ramp each cell shows, to draw only what changed.
+    shown: Vec<u8>,
+    marks: Vec<std.text.Char>,
+    inks: Vec<terminal.Style>,
 }
 
-/// One row of noise: thin at the top of the window and dense at the bottom.
-pub fn noise_row(y: u64, cols: u64, rows: u64, seed: u64) -> str {
-    let out = ""
-    let top = RAMP.len() - 1
-    for x in 0..cols {
-        let level = (grain(x, y, seed) * (y + 2) * top / (255 * (rows + 1)))
-        let at = std.num.min(level, top)
-        out.push(RAMP[at..at + 1])
+pub fn new_field(cols: u64, rows: u64, seed: u64, t: Theme) -> Field {
+    let f = Field { cols, rows, noise: [], wave: [], ease: [], phase: [], line: [], shown: [], marks: [], inks: [] }
+    let r = seed % 2_147_483_646 + 1
+    for _ in 0..SIDE * SIDE { r = r * 48_271 % 2_147_483_647; f.noise.push(((r >> 8) & 0xff).to_u8()) }
+    for _ in 0..BLOBS * 3 { r = r * 48_271 % 2_147_483_647; f.phase.push((r >> 8) & 0xff) }
+    for i in 0..256u64 {
+        // Smoothstep, which up and down again is close to a sine.
+        let up = if i < 128 { i * 2 } else { (256 - i) * 2 }
+        f.wave.push((up * up * (768 - 2 * up) / 65_536).to_u32())
+        f.ease.push((i * i * (768 - 2 * i) / 65_536).to_u32())
     }
-    out
+    for _ in 0..cols / STEP + 2 { f.line.push(0) }
+    for _ in 0..cols * rows { f.shown.push(0) }
+    for c in RAMP.chars() { f.marks.push(c) }
+    for part in TINT { f.inks.push(ink(blend(t.bg, splash_ink(t), part), t.bg)) }
+    f
 }
 
-/// Draws it over the whole window. A row has one colour, so a frame stays small on a slow link.
-pub fn draw_splash(mut g: terminal.Grid, cols: u64, rows: u64, seed: u64, t: Theme) {
+/// The noise at a place given in 256ths of its squares, 0 to 255.
+priv fn Field.noise_at(f: Field, x: u64, y: u64) -> u32 {
+    let (i, j) = ((x >> 8) % SIDE, (y >> 8) % SIDE)
+    let (k, l) = ((i + 1) % SIDE, (j + 1) % SIDE)
+    let (a, b) = (f.ease[x & 0xff], f.ease[y & 0xff])
+    let top = f.noise[j * SIDE + i].to_u32() * (256 - a) + f.noise[j * SIDE + k].to_u32() * a
+    let low = f.noise[l * SIDE + i].to_u32() * (256 - a) + f.noise[l * SIDE + k].to_u32() * a
+    (top * (256 - b) + low * b) >> 16
+}
+
+/// Where a wave is after `at` 16ths of its 256 steps.
+priv fn Field.wave_at(f: Field, at: u64) -> u64 {
+    let (i, part) = ((at / FINE) & 0xff, at % FINE)
+    (f.wave[i].to_u64() * (FINE - part) + f.wave[(i + 1) & 0xff].to_u64() * part) / FINE
+}
+
+/// The box kept clear for the wordmark, one row and two columns wider than it.
+priv fn brand_box(cols: u64, rows: u64) -> Rect {
+    Rect { x: (cols - BRAND_W) / 2 - 2, y: (rows - BRAND.len()) / 2 - 1, w: BRAND_W + 4, h: BRAND.len() + 2 }
+}
+
+/// How far `at` is outside `from` and the `len` after it.
+priv fn gap_to(at: u64, from: u64, len: u64) -> u64 { if at < from { from - at } else if at >= from + len { at + 1 - from - len } else { 0 } }
+
+/// Draws what changed since the last frame. `ms` is the time since the first, `left` the time to the end.
+pub fn Field.draw(mut f: Field, mut g: terminal.Grid, ms: u64, left: u64) {
+    let wide = f.cols / STEP + 1
+    let box = brand_box(f.cols, f.rows)
+    // Blobs are as big as the window allows, so that a phone gets a few whole ones and not one wall.
+    let size = std.num.max(std.num.min(wide, f.rows), 8)
+    let blobs: [(u64, u64, u64); 3] = [(0, 0, 1); 3]
+    for i in 0..BLOBS {
+        // A way across and back takes 15 seconds or more, and swelling about 10.
+        let across = f.wave_at(f.phase[i * 3] * FINE + ms * (16 + i * 3) * FINE / 1000)
+        let down = f.wave_at(f.phase[i * 3 + 1] * FINE + ms * (14 - i * 3) * FINE / 1000)
+        let swell = f.wave_at(f.phase[i * 3 + 2] * FINE + ms * (22 + i * 4) * FINE / 1000)
+        blobs[i] = (wide * FINE * across / 256, f.rows * FINE * down / 256, size * FINE * (90 + swell * 70 / 256) / 256)
+    }
+    let gone = if left < FADE_MS { ((FADE_MS - left) * 300 / FADE_MS).to_u32() } else { 0 }
+    for y in 0..f.rows {
+        for s in 0..wide + 1 {
+            let n = f.noise_at(s * 22 + ms / 10, y * 22 + ms / 24) * 2 + f.noise_at(s * 52 + 4000, y * 52 + 9000 - ms / 8)
+            let v = n * 120 / 765
+            for (bx, by, r) in blobs {
+                let dx = if s * FINE > bx { s * FINE - bx } else { bx - s * FINE }
+                let dy = if y * FINE > by { y * FINE - by } else { by - y * FINE }
+                let d = dx * dx + dy * dy
+                if d < r * r { let k = 256 - d * 256 / (r * r); v += (k * k * 150 / 65_536).to_u32() }
+            }
+            // Dimmer towards the wordmark, so that nothing dense stands against it.
+            let near = std.num.max(gap_to(s * STEP, box.x, box.w) / STEP, gap_to(y, box.y, box.h))
+            if near < 4 { v = v * (near.to_u32() + 1) / 5 }
+            v = std.num.min(if v > 34 { v - 34 } else { 0 }, 255)
+            f.line[s] = if v > gone { v - gone } else { 0 }
+        }
+        for x in 0..f.cols {
+            if gap_to(x, box.x, box.w) == 0 && gap_to(y, box.y, box.h) == 0 { continue }
+            let v = if x % STEP == 0 { f.line[x / STEP] } else { (f.line[x / STEP] + f.line[x / STEP + 1]) / 2 }
+            let was = f.shown[y * f.cols + x]
+            let least = (if v > STICK { v - STICK } else { 0 }) * 10 / 256
+            if was.to_u32() >= least && was.to_u32() <= std.num.min(v + STICK, 255) * 10 / 256 { continue }
+            let at = (v * 10 / 256).to_u8()
+            f.shown[y * f.cols + x] = at
+            terminal.put_char(mut g, x, y, f.marks[at.to_u64()], f.inks[at.to_u64()])
+        }
+    }
+}
+
+/// The empty window with the wordmark in it, which the field is then drawn around.
+pub fn draw_splash(mut g: terminal.Grid, cols: u64, rows: u64, t: Theme) {
     terminal.hide_cursor(mut g)
     fill(mut g, Rect { x: 0, y: 0, w: cols, h: rows }, ink(t.fg, t.bg))
-    for y in 0..rows {
-        let part = (24 + 120 * (y + 1) / rows).to_u32()
-        let _ = put(mut g, 0, y, cols, noise_row(y, cols, rows, seed), ink(blend(t.bg, t.accent, part), t.bg))
-    }
-    let x = (cols - BRAND_W) / 2
-    let y = (rows - BRAND.len()) / 2
-    fill(mut g, Rect { x: x - 2, y: y - 1, w: BRAND_W + 4, h: BRAND.len() + 2 }, ink(t.fg, t.bg))
-    for i in 0..BRAND.len() { let _ = put(mut g, x, y + i, BRAND_W, BRAND[i], bold(ink(t.accent, t.bg))) }
+    let box = brand_box(cols, rows)
+    for i in 0..BRAND.len() { let _ = put(mut g, box.x + 2, box.y + 1 + i, BRAND_W, BRAND[i], bold(ink(splash_ink(t), t.bg))) }
 }

@@ -233,12 +233,16 @@ project, type `default codex` at `ctrl+b :`, or tell the main chat. `default def
     conductor = big-pi      the agent the conductor runs, which has to be a Pi one
     root = ~/code           your code folder; repeat the line for more than one
     splash = off            no splash; ORCHEX_SPLASH=off does the same for one run
+    splash_seconds = 1.5    how long the splash stays; 0 is the same as off
+    splash_quick_seconds = 0.6    how long when the last one was under a minute ago; 0 for none then
 
 Decisions the conductor saves for a project are in `~/.orchex/notes`.
 
-The splash shows for 0.9 seconds when `orchex` starts the background process, while the main chat starts behind it, and
-any key ends it: enter, space and escape only that, others also arrive where they were going. It never shows when you come
-back to a running Orchex, outside a real terminal, or in a window too small for the wordmark.
+The splash is the Orchex wordmark in a slowly drifting field of characters, in the colours of your theme. It plays each time you
+open Orchex, for 1.5 seconds, while the main chat starts or your sessions load behind it. When the last one was less than a minute
+ago it takes 0.6 seconds. Any key ends it: enter, space and escape only that, others also arrive where they were going. To turn it
+off, put `splash = off` in the config; the two times are settings too, up to 10 seconds. It never shows outside a real terminal, or in a
+window too small for the wordmark.
 
 ## Harnesses
 
@@ -416,6 +420,9 @@ To record the demo again after a change to the interface, install [vhs](https://
 made by `tools/demo.py`, with a small example project and scripted agents, so it touches none of your sessions, uses no account and
 costs nothing. Each step waits for its text to appear, so a step that no longer works stops the recording instead of showing something
 wrong. Watch the result before you commit it.
+
+Commit messages carry no credits for tools. `git config core.hooksPath tools/hooks` turns on the hook that removes them; do that once
+in a new clone.
 
 Themes are generated from NvChad's base46 by `tools/gen_themes.lua`.
 

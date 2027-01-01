@@ -64,11 +64,11 @@ priv fn run() -> u8
         add = std.sys.Fs.resolve(arg) ?? ""
         if !is_dir(add) { std.sys.Stdio.eprintln("orchex: no such folder: $arg"); return 1 }
     }
-    let .Some((sock, fresh)) = reach_daemon(home) else {
+    let .Some((sock, _)) = reach_daemon(home) else {
         std.sys.Stdio.eprintln("orchex: the background process did not start; see $home/daemon.log")
         return 1
     }
-    match run_ui(home, sock, add, fresh) {
+    match run_ui(home, sock, add) {
         .Asked => { say("Left Orchex. Sessions keep running; run orchex to return.\n"); 0 }
         .Lost => { std.sys.Stdio.eprintln("orchex: the background process stopped"); 1 }
         .Outdated => {
